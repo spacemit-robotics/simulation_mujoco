@@ -1,0 +1,34 @@
+<mujoco model="scene_settings">
+  <compiler angle="radian"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body name="base" pos="0 0 1">
+      <freejoint name="root"/>
+      <geom type="box" size="0.15 0.15 0.15" mass="30"/>
+      <body name="link_a" pos="0 0.25 0">
+        <joint name="joint_a" type="hinge" axis="0 1 0" damping="0.05" armature="0.01"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02" mass="0.5"/>
+      </body>
+      <body name="link_b" pos="0 -0.25 0">
+        <joint name="joint_b" type="hinge" axis="0 1 0" damping="0.05" armature="0.01"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02" mass="0.5"/>
+      </body>
+    </body>
+    <!-- Scene bodies much heavier than the robot. -->
+    <body name="cabinet" pos="2 0 0.5">
+      <geom type="box" size="0.3 0.3 0.5" mass="400"/>
+      <body name="door" pos="-0.3 0.3 0">
+        <joint name="door_joint" type="hinge" axis="0 0 1" range="0 1.5" damping="1"/>
+        <geom type="box" size="0.01 0.3 0.45" pos="0 -0.3 0" mass="20"/>
+      </body>
+    </body>
+    <body name="crate" pos="-2 0 0.3">
+      <freejoint name="crate_joint"/>
+      <geom type="box" size="0.3 0.3 0.3" mass="200"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="joint_a" joint="joint_a"/>
+    <motor name="joint_b" joint="joint_b"/>
+  </actuator>
+</mujoco>

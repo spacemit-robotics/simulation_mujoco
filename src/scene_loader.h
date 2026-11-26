@@ -36,7 +36,8 @@ public:
     ~SceneLoader();
     bool Request(const std::string &path, ScenePrepareFn prepare);
     std::unique_ptr<SceneBundle> Take();
-    void Release(std::unique_ptr<SceneBundle> retired, bool switched);
+    void Release(std::unique_ptr<SceneBundle> retired, bool switched,
+        const std::string &reason = "different robot or changed support/contact");
     std::string StatusText();
 private:
     void Work();

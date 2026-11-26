@@ -190,13 +190,13 @@ std::string SceneLoader::StatusText() {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_;
 }
-void SceneLoader::Release(std::unique_ptr<SceneBundle> retired, bool switched) {
+void SceneLoader::Release(std::unique_ptr<SceneBundle> retired, bool switched, const std::string &reason) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (switched) {
         active_ = retired->path;
         status_ = "Active: " + std::filesystem::path(active_).filename().string();
     } else {
-        status_ = "Kept current scene: different robot or changed support/contact";
+        status_ = "Kept current scene: " + reason;
     }
     retired_ = std::move(retired);
     cv_.notify_one();

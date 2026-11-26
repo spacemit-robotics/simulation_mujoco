@@ -1,0 +1,12 @@
+simulation:
+  mujoco:
+    sim_dt: 0.001
+    viewer: false
+    init_height: 1.0
+    assist_height: 1.0
+    scenes:
+      scene_settings.xml:
+        sim_dt: 0.002
+        assist_kd: 150.0
+      other_scene.xml:
+        init_height: 2.0

@@ -28,6 +28,7 @@
 #include <exception>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -180,6 +181,7 @@ public:
     std::atomic<bool> respawn_{false};
     bool initial_assist_ = true;
     std::vector<std::string> scene_files_;
+    std::map<std::string, MujocoConfig> scene_configs_;  // 可切换场景各自的仿真参数，按文件名索引
     std::unique_ptr<SceneLoader> loader_;
     std::unique_ptr<SceneBundle> pending_view_;
     std::string view_path_;
@@ -236,10 +238,28 @@ public:
         return true;
     }
 
+    // 初始高度和悬挂参数随场景；用户调过的悬挂高度只在场景默认值变化时重设
+    void ApplySceneSettings(const MujocoConfig &scene) {
+        config.init_height = scene.init_height;
+        assist_kp_ = config.assist_kp = scene.assist_kp;
+        assist_kd_ = config.assist_kd = scene.assist_kd;
+        if (scene.assist_height != config.assist_height) {
+            target_assist_height_ = config.assist_height = scene.assist_height;
+        }
+    }
+
     void ApplyScene() {
         if (!loader_) return;
         auto next = loader_->Take();
         if (!next) return;
+        const auto settings = scene_configs_.find(fs::path(next->path).filename().string());
+        if (settings != scene_configs_.end() && settings->second.sim_dt != config.sim_dt) {
+            // 步长决定控制周期和物理步数的对应关系，运行中不更换
+            std::cout << "[MuJoCo] kept current scene (different sim_dt, start the simulator with it): "
+                    << next->path << std::endl;
+            loader_->Release(std::move(next), false, "different sim_dt, start the simulator with it");
+            return;
+        }
         if (!next->Transfer(model, data)) {
             std::cout << "[MuJoCo] kept current scene (incompatible robot or changed contact): "
                     << next->path << std::endl;
@@ -252,7 +272,8 @@ public:
         const int base_joint = FindFloatingBaseJoint();
         base_body_id_ = has_floating_base_ && base_joint >= 0 ? model->jnt_bodyid[base_joint] : 1;
         scene_key_ = mj_name2id(model, mjOBJ_KEY, "scene_init");
-        gravity_compensation_ = mj_getTotalmass(model) * std::abs(model->opt.gravity[2]);
+        gravity_compensation_ = RobotMass() * std::abs(model->opt.gravity[2]);
+        if (settings != scene_configs_.end()) ApplySceneSettings(settings->second);
         SetActuationEnabled(control_enabled_);
         if (next->activate) next->activate();
         if (scene_changed_) scene_changed_(next->path);
@@ -330,6 +351,13 @@ public:
         config = MujocoConfig::FromYaml(yaml_path, robot_name, num_dof, xml_path);
         config.xml_path = fs::absolute(xml_path).lexically_normal().string();
         scene_files_ = ReadSceneFiles(yaml_path);
+        for (const auto &file : scene_files_) {
+            const auto path = fs::path(config.xml_path).parent_path() / file;
+            if (fs::exists(path)) {
+                scene_configs_.emplace(file,
+                    MujocoConfig::FromYaml(yaml_path, robot_name, num_dof, path.string()));
+            }
+        }
         view_path_ = fs::path(config.xml_path).filename().string();
         if (!scene_files_.empty())
             loader_ = std::make_unique<SceneLoader>(config.viewer, config.sim_dt, config.xml_path);
@@ -374,8 +402,8 @@ public:
         // 悬挂PD增益（从YAML配置加载，不同机器人可独立配置）
         assist_kp_ = config.assist_kp;
         assist_kd_ = config.assist_kd;
-        // 整机重力前馈：按模型总质量自动抵消重力，使悬挂稳态精确停在 assist_height
-        gravity_compensation_ = mj_getTotalmass(model) * std::abs(model->opt.gravity[2]);
+        // 整机重力前馈：按机器人自身的质量抵消重力，使悬挂稳态精确停在 assist_height
+        gravity_compensation_ = RobotMass() * std::abs(model->opt.gravity[2]);
 
         // 初始化控制器
         target_pos_ = config.default_joint_pos;
@@ -470,6 +498,21 @@ public:
             }
         }
         return -1;
+    }
+
+    // 机器人的质量：浮动基座所在运动树的全部刚体，不含场景中的其他物体。
+    double RobotMass() const {
+        if (!has_floating_base_) {
+            return mj_getTotalmass(model);
+        }
+        const int root = model->body_rootid[base_body_id_];
+        double mass = 0.0;
+        for (int i = 1; i < model->nbody; i++) {
+            if (model->body_rootid[i] == root) {
+                mass += model->body_mass[i];
+            }
+        }
+        return mass;
     }
 
     void ResolveLayout() {

@@ -59,9 +59,32 @@ MujocoConfig MujocoConfig::FromYaml(const std::string &yaml_path,
 
     // ==================== simulation.mujoco 配置 ====================
 
-    const auto sim = cfg["simulation"]["mujoco"];
-    if (!sim) {
+    const YAML::Node common = cfg["simulation"]["mujoco"];
+    if (!common) {
         throw std::runtime_error("[MujocoConfig] 配置文件缺少 simulation.mujoco 节点");
+    }
+
+    // 场景级覆盖：simulation.mujoco.scenes.<场景文件名> 下的同名参数优先于公共值
+    YAML::Node sim = YAML::Clone(common);
+    const std::string scene = fs::path(config.xml_path).filename().string();
+    const YAML::Node scenes = common["scenes"];
+    if (scenes && !scenes.IsMap()) {
+        throw std::runtime_error("[MujocoConfig] simulation.mujoco.scenes 必须按场景文件名组织");
+    }
+    if (scenes && scenes[scene]) {
+        const YAML::Node overrides = scenes[scene];
+        if (!overrides.IsMap()) {
+            throw std::runtime_error("[MujocoConfig] simulation.mujoco.scenes." + scene + " 必须是参数表");
+        }
+        for (const auto &entry : overrides) {
+            const std::string key = entry.first.as<std::string>();
+            if (key != "init_height" && key != "assist_height" && key != "assist_kp" &&
+                key != "assist_kd" && key != "sim_dt" && key != "viewer") {
+                throw std::runtime_error("[MujocoConfig] simulation.mujoco.scenes." + scene +
+                    " 不支持参数 " + key);
+            }
+            sim[key] = entry.second;
+        }
     }
 
     // ==================== 仿真参数 ====================
@@ -73,6 +96,9 @@ MujocoConfig MujocoConfig::FromYaml(const std::string &yaml_path,
         throw std::runtime_error("[MujocoConfig] 配置文件缺少 simulation.mujoco.sim_dt");
     }
     config.sim_dt = sim["sim_dt"].as<double>();
+    if (!(config.sim_dt > 0.0)) {
+        throw std::runtime_error("[MujocoConfig] simulation.mujoco.sim_dt 必须大于 0");
+    }
     config.viewer = sim["viewer"] ? sim["viewer"].as<bool>() : true;
 
     config.assist_kp = sim["assist_kp"] ? sim["assist_kp"].as<double>() : 500.0;

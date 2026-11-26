@@ -19,6 +19,11 @@ simulation:
     # 是否创建窗口并渲染；无桌面环境或自动化闭环测试可设为 false
     viewer: true
 
-    # 悬挂力参数（可选，不配置时使用默认值；重力由仿真器按模型质量自动补偿）
+    # 悬挂力参数（可选，不配置时使用默认值；重力由仿真器按机器人自身质量自动补偿）
     # assist_kp: 500.0                  # 悬挂 PD 刚度
     # assist_kd: 100.0                  # 悬挂 PD 阻尼
+
+    # 场景级参数（可选）：按场景文件名覆盖上面的 init_height / assist_* / sim_dt / viewer
+    # scenes:
+    #   scene_kitchen.xml:
+    #     sim_dt: 0.002
