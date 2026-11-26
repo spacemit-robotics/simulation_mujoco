@@ -88,6 +88,14 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
         COMMAND test_mujoco_render_threading ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     set_tests_properties(mujoco_render_threading PROPERTIES TIMEOUT 20)
 endif()
+if(BUILD_TESTING)
+    # Headless: body joints by actuator mapping, auxiliary actuators, scene keyframe.
+    add_executable(test_mujoco_auxiliary_actuators tests/test_auxiliary_actuators.cpp)
+    target_link_libraries(test_mujoco_auxiliary_actuators PRIVATE mujoco_sim)
+    add_test(NAME mujoco_auxiliary_actuators
+        COMMAND test_mujoco_auxiliary_actuators ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    set_tests_properties(mujoco_auxiliary_actuators PROPERTIES TIMEOUT 30)
+endif()
 
 # ============================================================================
 # 安装
