@@ -7,6 +7,7 @@
  */
 
 #include "mujoco_sim.h"
+#include "scene_loader.h"
 
 #if defined(__riscv)
 // riscv64（K3）：裸 X11 + 老式 GLX 窗口，配合 gl4es 把桌面 GL 翻译到 PowerVR 硬件 GLES；不走 GLFW
@@ -149,6 +150,129 @@ public:
     double last_x_ = 0;
     double last_y_ = 0;
     ObserveFn observe_fn_;
+    SceneChangedFn scene_changed_;
+    std::function<void(const std::string &)> restart_;
+    std::atomic<bool> respawn_{false};
+    bool initial_assist_ = true;
+    std::vector<std::string> scene_files_;
+    std::unique_ptr<SceneLoader> loader_;
+    std::unique_ptr<SceneBundle> pending_view_;
+    std::string view_path_;
+    std::size_t selected_scene_ = 0;
+    bool show_menu_ = false;
+
+    void DrawSceneMenu(mjrRect viewport) const {
+        std::string text = show_menu_ ? "Scenes  |  Up/Down: select  Enter: load  Esc: cancel" :
+            (loader_ ? "Tab: Scenes  |  Backspace: Restart" : "Backspace: Restart");
+        if (show_menu_) {
+            for (std::size_t i = 0; i < scene_files_.size(); ++i) {
+                text += i == selected_scene_ ? "\n> " : "\n  ";
+                text += scene_files_[i];
+                if (scene_files_[i] == view_path_) text += "  (active)";
+            }
+        }
+        const auto status = loader_ ? loader_->StatusText() : std::string{};
+        if (!status.empty()) text += "\n" + status;
+        mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport, text.c_str(), nullptr, &con);
+    }
+
+    void ToggleSceneMenu() {
+        if (!loader_) return;
+        show_menu_ = !show_menu_;
+        if (show_menu_) {
+            const auto it = std::find(scene_files_.begin(), scene_files_.end(), view_path_);
+            selected_scene_ = it == scene_files_.end() ? 0 : static_cast<std::size_t>(it - scene_files_.begin());
+        }
+    }
+    void SelectSceneOrAdjustHeight(bool up) {
+        if (!show_menu_) {
+            InputAdjustAssist(up ? 0.05 : -0.05);
+            return;
+        }
+        const auto count = scene_files_.size();
+        selected_scene_ = (selected_scene_ + (up ? count - 1 : 1)) % count;
+    }
+    void ConfirmScene() {
+        if (!show_menu_) return;
+        RequestScene(selected_scene_);
+        show_menu_ = false;
+    }
+    void InputRestart() {
+        show_menu_ = false;
+        if (restart_) restart_(view_path_);
+        else respawn_ = true;  // Standalone viewer: apply on the physics thread.
+    }
+
+    bool RequestScene(std::size_t i) {
+        if (!loader_ || i >= scene_files_.size()) return false;
+        const auto path = (fs::path(config.xml_path).parent_path() / scene_files_[i]).string();
+        if (!loader_->Request(path)) return false;
+        std::cout << "[MuJoCo] loading scene: " << scene_files_[i] << std::endl;
+        return true;
+    }
+
+    void ApplyScene() {
+        if (!loader_) return;
+        auto next = loader_->Take();
+        if (!next) return;
+        if (!next->Transfer(model, data)) {
+            std::cout << "[MuJoCo] kept current scene (incompatible robot or changed contact): "
+                    << next->path << std::endl;
+            loader_->Release(std::move(next), false);
+            return;
+        }
+        std::swap(model, next->model);
+        std::swap(data, next->data);
+        base_body_id_ = FindFloatingBaseBody();
+        gravity_compensation_ = mj_getTotalmass(model) * std::abs(model->opt.gravity[2]);
+        SetActuationEnabled(control_enabled_);
+        if (scene_changed_) scene_changed_(next->path);
+        std::cout << "[MuJoCo] switched scene: " << next->path << " t=" << data->time << std::endl;
+        if (!config.viewer) {
+            loader_->Release(std::move(next), true);
+            return;
+        }
+#if !defined(__riscv)
+        mj_copyData(next->front, model, data);
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+#endif
+        pending_view_ = std::move(next);  // K3 caller already holds data_mutex_.
+    }
+
+    // GL resources are only touched by the thread owning the window. Do not
+    // hold the physics/snapshot mutex during texture uploads or resource disposal.
+    void RefreshView() {
+        std::unique_ptr<SceneBundle> next;
+        {
+#if defined(__riscv)
+            std::lock_guard<std::mutex> lock(data_mutex_);
+#else
+            std::lock_guard<std::mutex> lock(snapshot_mutex_);
+#endif
+            next = std::move(pending_view_);
+            if (!next) return;
+            view_path_ = fs::path(next->path).filename().string();
+#if !defined(__riscv)
+            std::swap(render_data_, next->front);
+            std::swap(render_snapshot_, next->back);
+            std::swap(render_model_, next->view);
+            snapshot_ready_ = false;
+#endif
+        }
+#if defined(__riscv)
+        const mjModel *view = next->view;
+#else
+        const mjModel *view = render_model_;
+#endif
+        mjv_freeScene(&scn);
+        mjv_makeScene(view, &scn, kMaxSceneObjects);
+        mjr_makeContext(view, &con, mjFONTSCALE_100);
+#if defined(__riscv)
+        scn.flags[mjRND_SHADOW] = 0;
+        scn.flags[mjRND_REFLECTION] = 0;
+#endif
+        loader_->Release(std::move(next), true);
+    }
 
     // 执行器总开关：兼容 position/motor 等不同 actuator 类型
     void SetActuationEnabled(bool enabled) {
@@ -174,6 +298,11 @@ public:
             bool assist) {
         // 加载 mujoco 自己的仿真参数
         config = MujocoConfig::FromYaml(yaml_path, robot_name, num_dof, xml_path);
+        config.xml_path = fs::absolute(xml_path).lexically_normal().string();
+        scene_files_ = ReadSceneFiles(yaml_path);
+        view_path_ = fs::path(config.xml_path).filename().string();
+        if (!scene_files_.empty())
+            loader_ = std::make_unique<SceneLoader>(config.viewer, config.sim_dt, config.xml_path);
         // 机器人固有属性由调用方传入
         config.default_joint_pos = default_joint_pos;
         config.kp = kp;
@@ -223,6 +352,7 @@ public:
         current_kd_ = config.kd;
         control_enabled_ = true;
         SetActuationEnabled(true);
+        initial_assist_ = assist;
         assist_enabled_ = assist;
         target_assist_height_ = config.assist_height;
         current_assist_height_ = config.assist_height;
@@ -288,6 +418,7 @@ public:
             std::cout << "[MuJoCo] 按 F 键切换悬挂保护" << std::endl;
             std::cout << "[MuJoCo] 按 ↑/↓ 键调节悬挂高度 (±5cm)" << std::endl;
             std::cout << "[MuJoCo] 按 R 键重置悬挂高度到默认值" << std::endl;
+            if (loader_) std::cout << "[MuJoCo] Tab: scenes; Up/Down: select; Enter: load; Esc: cancel" << std::endl;
         }
     }
 
@@ -386,6 +517,9 @@ public:
         std::cout << "\n[MuJoCo] 重置悬挂高度到默认值: " << GetAssistHeight() << "m" << std::endl;
     }
     void InputDrag(double dx, double dy, int height, bool shift) {
+#if defined(__riscv)
+        std::lock_guard<std::mutex> lock(data_mutex_);
+#endif
         if (!button_left_ && !button_middle_ && !button_right_) {
             return;
         }
@@ -403,6 +537,9 @@ public:
         mjv_moveCamera(CameraModel(), action, dx / height, dy / height, &scn, &cam);
     }
     void InputScroll(double yoffset) {
+#if defined(__riscv)
+        std::lock_guard<std::mutex> lock(data_mutex_);
+#endif
         mjv_moveCamera(CameraModel(), mjMOUSE_ZOOM, 0, 0.05 * yoffset, &scn, &cam);
     }
 
@@ -419,16 +556,23 @@ public:
                     break;
                 case KeyPress: {
                     KeySym ks = XLookupKeysym(&ev.xkey, 0);
-                    if (ks == XK_f || ks == XK_F) {
+                    if (ks == XK_Tab) {
+                        ToggleSceneMenu();
+                    } else if (ks == XK_BackSpace) {
+                        InputRestart();
+                    } else if (ks == XK_Return || ks == XK_KP_Enter) {
+                        ConfirmScene();
+                    } else if (ks == XK_f || ks == XK_F) {
                         InputToggleAssist();
                     } else if (ks == XK_Up) {
-                        InputAdjustAssist(0.05);
+                        SelectSceneOrAdjustHeight(true);
                     } else if (ks == XK_Down) {
-                        InputAdjustAssist(-0.05);
+                        SelectSceneOrAdjustHeight(false);
                     } else if (ks == XK_r || ks == XK_R) {
                         InputResetAssist();
                     } else if (ks == XK_Escape) {
-                        should_close_ = true;
+                        if (show_menu_) show_menu_ = false;
+                        else should_close_ = true;
                     }
                     break;
                 }
@@ -485,12 +629,15 @@ public:
             mjr_makeContext(model, &con, mjFONTSCALE_100);
             gl_ready_ = true;
             while (render_running_ && !should_close_) {
+                if (loader_) RefreshView();
                 {
                     std::lock_guard<std::mutex> lk(data_mutex_);
+                    if (pending_view_) continue;
                     mjv_updateScene(model, data, &opt, nullptr, &cam, mjCAT_ALL, &scn);
                 }
                 mjrRect viewport = {0, 0, win_width_, win_height_};
                 mjr_render(viewport, &scn, &con);
+                DrawSceneMenu(viewport);
                 glXSwapBuffers(x_display_, x_window_);
                 ProcessX11Events();
             }
@@ -522,12 +669,20 @@ public:
         if (act != GLFW_PRESS) {
             return;
         }
-        if (key == GLFW_KEY_F) {
+        if (key == GLFW_KEY_TAB) {
+            impl->ToggleSceneMenu();
+        } else if (key == GLFW_KEY_BACKSPACE) {
+            impl->InputRestart();
+        } else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
+            impl->ConfirmScene();
+        } else if (key == GLFW_KEY_ESCAPE) {
+            impl->show_menu_ = false;
+        } else if (key == GLFW_KEY_F) {
             impl->InputToggleAssist();
         } else if (key == GLFW_KEY_UP) {
-            impl->InputAdjustAssist(0.05);
+            impl->SelectSceneOrAdjustHeight(true);
         } else if (key == GLFW_KEY_DOWN) {
-            impl->InputAdjustAssist(-0.05);
+            impl->SelectSceneOrAdjustHeight(false);
         } else if (key == GLFW_KEY_R) {
             impl->InputResetAssist();
         }
@@ -707,13 +862,14 @@ public:
     void PublishRenderSnapshot() {
         // 画面允许丢帧；物理步进和通信不等待渲染方交换快照。
         std::unique_lock<std::mutex> lock(snapshot_mutex_, std::try_to_lock);
-        if (!lock.owns_lock()) return;
+        if (!lock.owns_lock() || pending_view_) return;
         mj_copyData(render_snapshot_, model, data);
         snapshot_ready_ = true;
     }
 
     // riscv 下渲染由 RenderLoop 在独立线程负责，不走此路径。
     void Render() {
+        if (loader_) RefreshView();
         {
             std::lock_guard<std::mutex> lock(snapshot_mutex_);
             if (snapshot_ready_) {
@@ -725,6 +881,7 @@ public:
         glfwGetFramebufferSize(window, &viewport.width, &viewport.height);
         mjv_updateScene(render_model_, render_data_, &opt, nullptr, &cam, mjCAT_ALL, &scn);
         mjr_render(viewport, &scn, &con);
+        DrawSceneMenu(viewport);
         glfwSwapBuffers(window);
         glfwPollEvents();
         window_alive_ = !glfwWindowShouldClose(window);
@@ -926,6 +1083,12 @@ void Simulator::Run(StepFn step_fn, std::function<bool()> continue_fn, double du
                 // K3 渲染仅在 mjv_updateScene 读取物理数据时持锁。
                 std::lock_guard<std::mutex> lock(impl_->data_mutex_);
 #endif
+                impl_->ApplyScene();
+                if (impl_->respawn_.exchange(false)) {
+                    mj_resetData(impl_->model, impl_->data);
+                    impl_->Reset();
+                    impl_->assist_enabled_ = impl_->initial_assist_;
+                }
                 if (step_fn) {
                     auto cmd = step_fn(impl_->GetState());
                     if (cmd.has_value()) {
@@ -1019,6 +1182,18 @@ void Simulator::SetControl(const SimControl &ctrl) {
 
 void Simulator::SetObserveCallback(ObserveFn observe_fn) {
     impl_->observe_fn_ = std::move(observe_fn);
+}
+
+bool Simulator::RequestScene(std::size_t index) {
+    return impl_->RequestScene(index);
+}
+
+void Simulator::SetSceneChangedCallback(SceneChangedFn fn) {
+    impl_->scene_changed_ = std::move(fn);
+}
+
+void Simulator::SetRestartCallback(std::function<void(const std::string &)> fn) {
+    impl_->restart_ = std::move(fn);
 }
 
 const MujocoConfig &Simulator::GetConfig() const {

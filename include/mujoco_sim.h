@@ -147,6 +147,18 @@ public:
     /** @brief 重置仿真到初始状态 */
     void Reset();
 
+    /** @brief Queue a configured scene (zero-based); applied between physics steps if compatible. */
+    bool RequestScene(std::size_t index);
+
+    /** @brief Run on the physics thread just before observing the newly selected scene.
+     * The old model remains valid until this call returns. Do not perform loading here.
+     */
+    using SceneChangedFn = std::function<void(const std::string &)>;
+    void SetSceneChangedCallback(SceneChangedFn fn);
+
+    /** @brief Delegate the viewer's Backspace key to a simulation supervisor (active XML filename). */
+    void SetRestartCallback(std::function<void(const std::string &)> fn);
+
     /**
      * @brief 运行仿真主循环
      *
