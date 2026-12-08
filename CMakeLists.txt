@@ -42,6 +42,7 @@ option(BUILD_EXAMPLES "Build example programs" ON)
 
 add_library(mujoco_sim SHARED
     src/mujoco_sim.cpp
+    src/scene_loader.cpp
     src/mujoco_config.cpp
 )
 
@@ -69,6 +70,10 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+    add_executable(test_scene_transfer tests/test_scene_transfer.cpp)
+    target_include_directories(test_scene_transfer PRIVATE src)
+    target_link_libraries(test_scene_transfer PRIVATE mujoco_sim)
+    add_test(NAME mujoco_scene_transfer COMMAND test_scene_transfer)
     add_executable(test_mujoco_render_threading tests/test_render_threading.cpp)
     target_link_libraries(test_mujoco_render_threading PRIVATE mujoco_sim)
     # The test replaces graphics entry points without opening a real window.

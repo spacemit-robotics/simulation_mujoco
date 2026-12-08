@@ -10,6 +10,7 @@
  */
 
 #include "mujoco_sim.h"
+#include "scene_loader.h"
 
 #include <yaml-cpp/yaml.h>
 
@@ -20,6 +21,18 @@
 namespace fs = std::filesystem;
 
 namespace mujoco_sim {
+
+std::vector<std::string> ReadSceneFiles(const std::string &yaml_path) {
+    const auto scenes = YAML::LoadFile(yaml_path)["simulation"]["mujoco"]["scene_files"];
+    if (!scenes) return {};
+    auto files = scenes.as<std::vector<std::string>>();
+    if (files.size() > 9) throw std::invalid_argument("scene_files: maximum nine scenes");
+    for (const auto &name : files) {
+        if (fs::path(name).filename() != name || fs::path(name).extension() != ".xml")
+            throw std::invalid_argument("scene_files: expected XML filenames");
+    }
+    return files;
+}
 
 MujocoConfig MujocoConfig::FromYaml(const std::string &yaml_path,
                                     const std::string &robot_name,

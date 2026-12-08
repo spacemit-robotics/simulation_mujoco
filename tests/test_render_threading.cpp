@@ -227,6 +227,7 @@ void glfwPollEvents() {
 
 void mjr_makeContext(const mjModel *, mjrContext *, int) { CheckOwner(); }
 void mjr_freeContext(mjrContext *) { CheckOwner(); }
+void mjr_overlay(int, int, mjrRect, const char *, const char *, const mjrContext *) { CheckOwner(); }
 void mjv_updateScene(const mjModel *model, mjData *data, const mjvOption *,
         const mjvPerturb *, mjvCamera *, int, mjvScene *) {
     CheckOwner();
