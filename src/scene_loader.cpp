@@ -16,36 +16,71 @@
 
 namespace mujoco_sim {
 namespace {
-bool SameName(const mjModel *a, const mjModel *b, mjtObj type, int id) {
-    const char *x = mj_id2name(a, type, id), *y = mj_id2name(b, type, id);
+bool SameName(const mjModel *a, int i, const mjModel *b, int j, mjtObj type) {
+    const char *x = mj_id2name(a, type, i), *y = mj_id2name(b, type, j);
     return x && y ? std::strcmp(x, y) == 0 : x == y;
+}
+
+bool SameValues(const mjtNum *a, const mjtNum *b, int n) {
+    return std::equal(a, a + n, b);
+}
+
+// Number moving bodies and their ancestors in tree order, ignoring static scenery.
+struct RobotBodies {
+    explicit RobotBodies(const mjModel *m) : index(m->nbody, -1) {
+        index[0] = 0;
+        for (int i = m->nbody - 1; i > 0; --i) {
+            if (m->body_weldid[i] || index[i] >= 0) index[i] = index[m->body_parentid[i]] = 0;
+        }
+        for (int i = 0; i < m->nbody; ++i) {
+            if (index[i] < 0) continue;
+            index[i] = static_cast<int>(ids.size());
+            ids.push_back(i);
+        }
+    }
+    std::vector<int> index, ids;
+};
+
+bool SameBodies(const mjModel *a, const RobotBodies &left, const mjModel *b, const RobotBodies &right) {
+    if (left.ids.size() != right.ids.size()) return false;
+    for (size_t k = 1; k < left.ids.size(); ++k) {
+        const int i = left.ids[k], j = right.ids[k];
+        if (left.index[a->body_parentid[i]] != right.index[b->body_parentid[j]] ||
+            !SameName(a, i, b, j, mjOBJ_BODY) || a->body_jntnum[i] != b->body_jntnum[j] ||
+            a->body_jntadr[i] != b->body_jntadr[j] || a->body_mass[i] != b->body_mass[j] ||
+            !SameValues(a->body_pos + 3*i, b->body_pos + 3*j, 3) ||
+            !SameValues(a->body_quat + 4*i, b->body_quat + 4*j, 4) ||
+            !SameValues(a->body_ipos + 3*i, b->body_ipos + 3*j, 3) ||
+            !SameValues(a->body_iquat + 4*i, b->body_iquat + 4*j, 4) ||
+            !SameValues(a->body_inertia + 3*i, b->body_inertia + 3*j, 3)) return false;
+    }
+    return true;
 }
 
 // Compare actual support contacts in world coordinates, not geometry ids (the
 // two maps can number the same floor differently). Side contacts also count.
-bool HasContact(const mjModel *m, const mjData *d, const mjContact &other,
-        const char *robot_body, bool check_depth) {
+bool HasContact(const mjModel *m, const mjData *d, const RobotBodies &bodies, const mjContact &other,
+        int robot_body, bool check_depth) {
     for (int i = 0; i < d->ncon; ++i) {
         const auto &c = d->contact[i];
         if (c.geom[0] < 0 || c.geom[1] < 0) continue;
         int a = m->geom_bodyid[c.geom[0]], b = m->geom_bodyid[c.geom[1]];
         if ((m->body_weldid[a] == 0) == (m->body_weldid[b] == 0)) continue;
-        const auto *name = mj_id2name(m, mjOBJ_BODY, m->body_weldid[a] ? a : b);
-        if (name && robot_body && std::strcmp(name, robot_body) == 0 &&
+        if (bodies.index[m->body_weldid[a] ? a : b] == robot_body &&
                 mju_dist3(c.pos, other.pos) < 0.05 && (!check_depth || other.dist >= c.dist - 0.005))
             return true;
     }
     return false;
 }
-bool ContactsMatch(const mjModel *a, const mjData *da, const mjModel *b,
-        const mjData *db, bool check_depth) {
+bool ContactsMatch(const mjModel *a, const mjData *da, const RobotBodies &left, const mjModel *b,
+        const mjData *db, const RobotBodies &right, bool check_depth) {
     for (int i = 0; i < da->ncon; ++i) {
         const auto &c = da->contact[i];
         if (c.geom[0] < 0 || c.geom[1] < 0 || c.dist > 0.001) continue;
         int x = a->geom_bodyid[c.geom[0]], y = a->geom_bodyid[c.geom[1]];
         if ((a->body_weldid[x] == 0) == (a->body_weldid[y] == 0)) continue;
-        const auto *name = mj_id2name(a, mjOBJ_BODY, a->body_weldid[x] ? x : y);
-        if (!HasContact(b, db, c, name, check_depth)) return false;
+        const int body = left.index[a->body_weldid[x] ? x : y];
+        if (!HasContact(b, db, right, c, body, check_depth)) return false;
     }
     return true;
 }
@@ -65,14 +100,18 @@ bool SceneBundle::Transfer(const mjModel *old, mjData *state) {
     if (old->nq != model->nq || old->nv != model->nv || old->njnt != model->njnt ||
             old->nu != model->nu || old->na != model->na || old->nmocap || model->nmocap ||
             old->nplugin || model->nplugin || old->neq || model->neq) return false;
+    const RobotBodies from(old), to(model);
+    if (!SameBodies(old, from, model, to) ||
+            (old->nq && !SameValues(old->qpos0, model->qpos0, old->nq))) return false;
     for (int i = 0; i < old->njnt; ++i) {
-        if (!SameName(old, model, mjOBJ_JOINT, i) || old->jnt_type[i] != model->jnt_type[i] ||
-                !std::equal(old->jnt_axis + 3*i, old->jnt_axis + 3*i + 3, model->jnt_axis + 3*i) ||
+        if (!SameName(old, i, model, i, mjOBJ_JOINT) || old->jnt_type[i] != model->jnt_type[i] ||
+                !SameValues(old->jnt_pos + 3*i, model->jnt_pos + 3*i, 3) ||
+                !SameValues(old->jnt_axis + 3*i, model->jnt_axis + 3*i, 3) ||
                 old->jnt_qposadr[i] != model->jnt_qposadr[i] ||
                 old->jnt_dofadr[i] != model->jnt_dofadr[i]) return false;
     }
     for (int i = 0; i < old->nu; ++i) {
-        if (!SameName(old, model, mjOBJ_ACTUATOR, i) ||
+        if (!SameName(old, i, model, i, mjOBJ_ACTUATOR) ||
                 old->actuator_trntype[i] != model->actuator_trntype[i] ||
                 old->actuator_trnid[2*i] != model->actuator_trnid[2*i] ||
                 old->actuator_trnid[2*i+1] != model->actuator_trnid[2*i+1] ||
@@ -88,7 +127,8 @@ bool SceneBundle::Transfer(const mjModel *old, mjData *state) {
     mj_forward(model, data);
     // mj_step advances qpos after computing contacts. Compare both worlds at the transferred pose.
     mj_fwdPosition(old, state);
-    return ContactsMatch(old, state, model, data, false) && ContactsMatch(model, data, old, state, true);
+    return ContactsMatch(old, state, from, model, data, to, false) &&
+        ContactsMatch(model, data, to, old, state, from, true);
 }
 
 SceneLoader::SceneLoader(bool viewer, double timestep, std::string active)
