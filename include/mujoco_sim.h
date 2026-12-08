@@ -184,6 +184,8 @@ public:
      * 回调内不应修改 model/data。
      */
     void SetObserveCallback(ObserveFn observe_fn);
+    /** @brief Append optional viewer-only geometry on the render thread. */
+    void SetOverlayCallback(std::function<void(void *)> fn);
 
     // ---- 状态访问 ----
 

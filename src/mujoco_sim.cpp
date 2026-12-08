@@ -150,6 +150,7 @@ public:
     double last_x_ = 0;
     double last_y_ = 0;
     ObserveFn observe_fn_;
+    std::function<void(void *)> overlay_;
     SceneChangedFn scene_changed_;
     std::function<void(const std::string &)> restart_;
     std::atomic<bool> respawn_{false};
@@ -636,6 +637,7 @@ public:
                     mjv_updateScene(model, data, &opt, nullptr, &cam, mjCAT_ALL, &scn);
                 }
                 mjrRect viewport = {0, 0, win_width_, win_height_};
+                if (overlay_) overlay_(&scn);
                 mjr_render(viewport, &scn, &con);
                 DrawSceneMenu(viewport);
                 glXSwapBuffers(x_display_, x_window_);
@@ -880,6 +882,7 @@ public:
         mjrRect viewport = {0, 0, 0, 0};
         glfwGetFramebufferSize(window, &viewport.width, &viewport.height);
         mjv_updateScene(render_model_, render_data_, &opt, nullptr, &cam, mjCAT_ALL, &scn);
+        if (overlay_) overlay_(&scn);
         mjr_render(viewport, &scn, &con);
         DrawSceneMenu(viewport);
         glfwSwapBuffers(window);
@@ -1178,6 +1181,10 @@ void Simulator::SetControl(const SimControl &ctrl) {
     impl_->target_vel_ = ctrl.target_vel;
     impl_->current_kp_ = ctrl.kp;
     impl_->current_kd_ = ctrl.kd;
+}
+
+void Simulator::SetOverlayCallback(std::function<void(void *)> fn) {
+    impl_->overlay_ = std::move(fn);
 }
 
 void Simulator::SetObserveCallback(ObserveFn observe_fn) {
