@@ -19,11 +19,7 @@ std::string Arm(const std::string &height = ".3", const std::string &mass = ".2"
         "/><geom type='sphere' size='" + radius + "' mass='" + mass + "'/></body>";
 }
 
-void Load(SceneBundle &s, const char *ground, const char *joint = "root",
-        const std::string &scenery = "", const std::string &extra_link = "") {
-    const std::string xml = std::string("<mujoco><worldbody><geom type='plane' size='2 2 .1' pos='0 0 ") +
-        ground + "'/>" + scenery + "<body pos='0 0 .099'><freejoint name='" + joint +
-        "'/><geom type='sphere' size='.1' mass='1'/>" + extra_link + "</body></worldbody></mujoco>";
+void LoadXml(SceneBundle &s, const std::string &xml) {
     char error[256]{};
     std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec(
         mj_parseXMLString(xml.c_str(), nullptr, error, sizeof(error)), mj_deleteSpec);
@@ -32,6 +28,30 @@ void Load(SceneBundle &s, const char *ground, const char *joint = "root",
     if (!s.model) throw std::runtime_error(mjs_getError(spec.get()));
     s.data = mj_makeData(s.model);
     mj_forward(s.model, s.data);
+}
+
+void Load(SceneBundle &s, const char *ground, const char *joint = "root",
+        const std::string &scenery = "", const std::string &extra_link = "", const std::string &actuator = "") {
+    LoadXml(s, std::string("<mujoco><worldbody><geom type='plane' size='2 2 .1' pos='0 0 ") +
+        ground + "'/>" + scenery + "<body pos='0 0 .099'><freejoint name='" + joint +
+        "'/><geom type='sphere' size='.1' mass='1'/>" + extra_link + "</body></worldbody>" + actuator + "</mujoco>");
+}
+
+bool CheckSupportDirection() {
+    const std::string ball = "<body name='robot'><freejoint/><geom size='.01'/></body>";
+    const auto surface = [](const char *z) {
+        return std::string("<body pos='0 0 ") + z + "'><geom size='.01'/></body>";
+    };
+    const auto load = [](SceneBundle &s, const std::string &bodies) {
+        LoadXml(s, "<mujoco><worldbody>" + bodies + "</worldbody></mujoco>");
+    };
+    SceneBundle below, reordered, above;
+    load(below, surface("-.019") + ball);
+    load(reordered, ball + surface("-.019"));
+    load(above, surface(".019") + ball);
+    // Contact positions are less than 5 cm apart and depths are identical.
+    return below.data->ncon == 1 && reordered.data->ncon == 1 && above.data->ncon == 1 &&
+        reordered.Transfer(below.model, below.data) && !above.Transfer(below.model, below.data);
 }
 }  // namespace
 
@@ -71,6 +91,33 @@ int main() {
         Load(different, "0", "root", "", changed);
         if (different.Transfer(robot.model, robot.data)) {
             std::cerr << "transferred state to a structurally different arm: " << changed << '\n';
+            return 1;
+        }
+    }
+    if (!CheckSupportDirection()) {
+        std::cerr << "scene transfer did not preserve the direction of support\n";
+        return 1;
+    }
+    const auto motor = [](const std::string &params) {
+        return "<actuator><general name='drive' joint='elbow' biastype='affine' " + params + "/></actuator>";
+    };
+    SceneBundle driven, identical;
+    Load(driven, "0", "root", "", Arm(), motor(""));
+    Load(identical, "0", "root", "", Arm(), motor(""));
+    if (!identical.Transfer(driven.model, driven.data)) return 1;
+    for (const char *p : {"gear='2'", "gainprm='2'", "biasprm='0 2 0'", "ctrlrange='-1 1'"}) {
+        SceneBundle changed;
+        Load(changed, "0", "root", "", Arm(), motor(p));
+        if (changed.Transfer(driven.model, driven.data)) {
+            std::cerr << "accepted changed actuator: " << p << '\n';
+            return 1;
+        }
+    }
+    for (const char *p : {"damping='1'", "range='-15 15'", "armature='.1'"}) {
+        SceneBundle changed;
+        Load(changed, "0", "root", "", Arm(".3", ".2", ".04", p), motor(""));
+        if (changed.Transfer(driven.model, driven.data)) {
+            std::cerr << "accepted changed joint: " << p << '\n';
             return 1;
         }
     }

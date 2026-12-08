@@ -60,13 +60,18 @@ bool SameBodies(const mjModel *a, const RobotBodies &left, const mjModel *b, con
 // Compare actual support contacts in world coordinates, not geometry ids (the
 // two maps can number the same floor differently). Side contacts also count.
 bool HasContact(const mjModel *m, const mjData *d, const RobotBodies &bodies, const mjContact &other,
-        int robot_body, bool check_depth) {
+        int robot_body, bool other_robot_first, bool check_depth) {
+    constexpr double kMinNormalDot = 0.984807753;  // cos(10 degrees)
     for (int i = 0; i < d->ncon; ++i) {
         const auto &c = d->contact[i];
         if (c.geom[0] < 0 || c.geom[1] < 0) continue;
         int a = m->geom_bodyid[c.geom[0]], b = m->geom_bodyid[c.geom[1]];
         if ((m->body_weldid[a] == 0) == (m->body_weldid[b] == 0)) continue;
-        if (bodies.index[m->body_weldid[a] ? a : b] == robot_body &&
+        const bool robot_first = m->body_weldid[a] != 0;
+        // MuJoCo orients the normal from geom[0] to geom[1]; compare toward the robot in both maps.
+        const double sign = robot_first == other_robot_first ? 1.0 : -1.0;
+        if (bodies.index[robot_first ? a : b] == robot_body &&
+                sign * mju_dot3(c.frame, other.frame) >= kMinNormalDot &&
                 mju_dist3(c.pos, other.pos) < 0.05 && (!check_depth || other.dist >= c.dist - 0.005))
             return true;
     }
@@ -80,7 +85,7 @@ bool ContactsMatch(const mjModel *a, const mjData *da, const RobotBodies &left, 
         int x = a->geom_bodyid[c.geom[0]], y = a->geom_bodyid[c.geom[1]];
         if ((a->body_weldid[x] == 0) == (a->body_weldid[y] == 0)) continue;
         const int body = left.index[a->body_weldid[x] ? x : y];
-        if (!HasContact(b, db, right, c, body, check_depth)) return false;
+        if (!HasContact(b, db, right, c, body, a->body_weldid[x] != 0, check_depth)) return false;
     }
     return true;
 }
@@ -102,9 +107,20 @@ bool SceneBundle::Transfer(const mjModel *old, mjData *state) {
             old->nplugin || model->nplugin || old->neq || model->neq) return false;
     const RobotBodies from(old), to(model);
     if (!SameBodies(old, from, model, to) ||
-            (old->nq && !SameValues(old->qpos0, model->qpos0, old->nq))) return false;
+            (old->nq && (!SameValues(old->qpos0, model->qpos0, old->nq) ||
+                        !SameValues(old->qpos_spring, model->qpos_spring, old->nq)))) return false;
+    if (old->nv && (!SameValues(old->dof_damping, model->dof_damping, old->nv) ||
+                    !SameValues(old->dof_armature, model->dof_armature, old->nv) ||
+                    !SameValues(old->dof_frictionloss, model->dof_frictionloss, old->nv))) return false;
     for (int i = 0; i < old->njnt; ++i) {
         if (!SameName(old, i, model, i, mjOBJ_JOINT) || old->jnt_type[i] != model->jnt_type[i] ||
+                old->jnt_limited[i] != model->jnt_limited[i] || old->jnt_margin[i] != model->jnt_margin[i] ||
+                old->jnt_stiffness[i] != model->jnt_stiffness[i] ||
+                old->jnt_actfrclimited[i] != model->jnt_actfrclimited[i] ||
+                !SameValues(old->jnt_range + 2*i, model->jnt_range + 2*i, 2) ||
+                !SameValues(old->jnt_actfrcrange + 2*i, model->jnt_actfrcrange + 2*i, 2) ||
+                !SameValues(old->jnt_solref + mjNREF*i, model->jnt_solref + mjNREF*i, mjNREF) ||
+                !SameValues(old->jnt_solimp + mjNIMP*i, model->jnt_solimp + mjNIMP*i, mjNIMP) ||
                 !SameValues(old->jnt_pos + 3*i, model->jnt_pos + 3*i, 3) ||
                 !SameValues(old->jnt_axis + 3*i, model->jnt_axis + 3*i, 3) ||
                 old->jnt_qposadr[i] != model->jnt_qposadr[i] ||
@@ -115,6 +131,20 @@ bool SceneBundle::Transfer(const mjModel *old, mjData *state) {
                 old->actuator_trntype[i] != model->actuator_trntype[i] ||
                 old->actuator_trnid[2*i] != model->actuator_trnid[2*i] ||
                 old->actuator_trnid[2*i+1] != model->actuator_trnid[2*i+1] ||
+                old->actuator_actadr[i] != model->actuator_actadr[i] ||
+                old->actuator_actnum[i] != model->actuator_actnum[i] ||
+                old->actuator_actearly[i] != model->actuator_actearly[i] ||
+                old->actuator_ctrllimited[i] != model->actuator_ctrllimited[i] ||
+                old->actuator_forcelimited[i] != model->actuator_forcelimited[i] ||
+                old->actuator_actlimited[i] != model->actuator_actlimited[i] ||
+                !SameValues(old->actuator_ctrlrange + 2*i, model->actuator_ctrlrange + 2*i, 2) ||
+                !SameValues(old->actuator_forcerange + 2*i, model->actuator_forcerange + 2*i, 2) ||
+                !SameValues(old->actuator_actrange + 2*i, model->actuator_actrange + 2*i, 2) ||
+                !SameValues(old->actuator_gear + 6*i, model->actuator_gear + 6*i, 6) ||
+                !SameValues(old->actuator_gainprm + mjNGAIN*i, model->actuator_gainprm + mjNGAIN*i, mjNGAIN) ||
+                !SameValues(old->actuator_biasprm + mjNBIAS*i, model->actuator_biasprm + mjNBIAS*i, mjNBIAS) ||
+                !SameValues(old->actuator_dynprm + mjNDYN*i, model->actuator_dynprm + mjNDYN*i, mjNDYN) ||
+                old->actuator_gaintype[i] != model->actuator_gaintype[i] ||
                 old->actuator_dyntype[i] != model->actuator_dyntype[i] ||
                 old->actuator_biastype[i] != model->actuator_biastype[i]) return false;
     }
