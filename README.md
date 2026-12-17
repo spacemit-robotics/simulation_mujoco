@@ -186,6 +186,8 @@ MuJoCo 仿真器主类，内部管理物理步进、实时同步、渲染和悬�
 | :--- | :--- | :--- | :--- |
 | 构造 | `yaml_path, robot_name, num_dof, xml_path, default_joint_pos, kp={}, kd={}, assist=true` | — | 加载 `simulation.mujoco` 仿真参数并初始化 MuJoCo 场景；`default_joint_pos` 必传，`kp/kd` 为 MuJoCo 启动初始增益（可选） |
 | `Reset` | — | `void` | 重置仿真到初始状态 |
+| `SetScenePrepareCallback` | `ScenePrepareFn` | `void` | 在运行前注册，立即为初始模型准备并启用资源。切换时后台线程先准备资源，兼容性检查通过后物理线程才调用返回的启用函数。启用函数应只交换资源，避免阻塞或抛出异常。 |
+| `SetOverlayCallback` | `std::function<void(void *)>` | `void` | 在渲染线程更新场景后、绘制前向 `mjvScene` 添加装饰几何体。 |
 | `Run` | `step_fn, continue_fn, duration=-1` | `void` | 按实时节拍运行物理仿真，可选窗口渲染；`duration=-1` 表示持续运行 |
 | `GetState` | — | `SimState` | 获取当前机器人状态 |
 | `SetControl` | `const SimControl &ctrl` | `void` | 设置完整控制指令 |

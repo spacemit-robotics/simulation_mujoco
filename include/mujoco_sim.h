@@ -112,6 +112,10 @@ struct ObserveFrame {
 
 using ObserveFn = std::function<void(const SimState &, const ObserveFrame &)>;
 
+// Prepare resources for a read-only mjModel. The returned action installs them
+// only if the scene is accepted. Keep that action short and non-throwing.
+using ScenePrepareFn = std::function<std::function<void()>(const void *)>;
+
 /**
  * @brief MuJoCo 仿真器
  */
@@ -150,6 +154,12 @@ public:
     /** @brief Queue a configured scene (zero-based); applied between physics steps if compatible. */
     bool RequestScene(std::size_t index);
 
+    /** @brief Register before Run or RequestScene. The initial model is prepared
+     * and activated immediately. Replacements are prepared by the loader and
+     * activated on the physics thread before the first step in the new scene.
+     */
+    void SetScenePrepareCallback(ScenePrepareFn fn);
+
     /** @brief Run on the physics thread just before observing the newly selected scene.
      * The old model remains valid until this call returns. Do not perform loading here.
      */
@@ -184,6 +194,8 @@ public:
      * 回调内不应修改 model/data。
      */
     void SetObserveCallback(ObserveFn observe_fn);
+    /** @brief Append optional viewer-only geometry on the render thread. */
+    void SetOverlayCallback(std::function<void(void *)> fn);
 
     // ---- 状态访问 ----
 

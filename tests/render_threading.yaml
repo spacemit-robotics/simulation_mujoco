@@ -2,3 +2,4 @@ simulation:
   mujoco:
     sim_dt: 0.001
     viewer: true
+    scene_files: [render_replacement.xml]

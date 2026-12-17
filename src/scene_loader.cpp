@@ -168,7 +168,7 @@ SceneLoader::~SceneLoader() {
     cv_.notify_one();
     worker_.join();
 }
-bool SceneLoader::Request(const std::string &path) {
+bool SceneLoader::Request(const std::string &path, ScenePrepareFn prepare) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (busy_) return false;
     if (path == active_) {
@@ -177,6 +177,7 @@ bool SceneLoader::Request(const std::string &path) {
     }
     busy_ = true;
     requested_ = path;
+    prepare_ = std::move(prepare);
     status_ = "Loading: " + std::filesystem::path(path).filename().string();
     cv_.notify_one();
     return true;
@@ -203,6 +204,7 @@ void SceneLoader::Release(std::unique_ptr<SceneBundle> retired, bool switched) {
 void SceneLoader::Work() {
     for (;;) {
         std::string path;
+        ScenePrepareFn prepare;
         std::unique_ptr<SceneBundle> retired;
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -210,6 +212,7 @@ void SceneLoader::Work() {
             if (stop_) return;
             if (retired_) { retired = std::move(retired_); busy_ = false; }
             path.swap(requested_);
+            prepare.swap(prepare_);
         }
         retired.reset();
         if (path.empty()) continue;
@@ -235,6 +238,7 @@ void SceneLoader::Work() {
                 if (!next->front || !next->back) throw std::bad_alloc();
 #endif
             }
+            if (prepare) next->activate = prepare(next->model);
             std::lock_guard<std::mutex> lock(mutex_);
             ready_ = std::move(next);
         } catch (const std::exception &e) {

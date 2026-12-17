@@ -8,6 +8,7 @@
 #define SCENE_LOADER_H
 
 #include <mujoco/mujoco.h>
+#include "mujoco_sim.h"
 
 #include <condition_variable>
 #include <memory>
@@ -22,6 +23,7 @@ std::vector<std::string> ReadSceneFiles(const std::string &yaml_path);
 
 struct SceneBundle {
     std::string path;
+    std::function<void()> activate;
     mjModel *model = nullptr, *view = nullptr;
     mjData *data = nullptr, *front = nullptr, *back = nullptr;
     ~SceneBundle();
@@ -32,7 +34,7 @@ class SceneLoader {
 public:
     SceneLoader(bool viewer, double timestep, std::string active);
     ~SceneLoader();
-    bool Request(const std::string &path);
+    bool Request(const std::string &path, ScenePrepareFn prepare);
     std::unique_ptr<SceneBundle> Take();
     void Release(std::unique_ptr<SceneBundle> retired, bool switched);
     std::string StatusText();
@@ -44,6 +46,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::string requested_, active_, status_;
+    ScenePrepareFn prepare_;
     std::unique_ptr<SceneBundle> ready_, retired_;
     std::thread worker_;
 };
