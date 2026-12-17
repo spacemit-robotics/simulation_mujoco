@@ -151,6 +151,7 @@ public:
     double last_y_ = 0;
     ObserveFn observe_fn_;
     std::function<void(void *)> overlay_;
+    ScenePrepareFn scene_prepare_;
     SceneChangedFn scene_changed_;
     std::function<void(const std::string &)> restart_;
     std::atomic<bool> respawn_{false};
@@ -207,7 +208,7 @@ public:
     bool RequestScene(std::size_t i) {
         if (!loader_ || i >= scene_files_.size()) return false;
         const auto path = (fs::path(config.xml_path).parent_path() / scene_files_[i]).string();
-        if (!loader_->Request(path)) return false;
+        if (!loader_->Request(path, scene_prepare_)) return false;
         std::cout << "[MuJoCo] loading scene: " << scene_files_[i] << std::endl;
         return true;
     }
@@ -227,6 +228,7 @@ public:
         base_body_id_ = FindFloatingBaseBody();
         gravity_compensation_ = mj_getTotalmass(model) * std::abs(model->opt.gravity[2]);
         SetActuationEnabled(control_enabled_);
+        if (next->activate) next->activate();
         if (scene_changed_) scene_changed_(next->path);
         std::cout << "[MuJoCo] switched scene: " << next->path << " t=" << data->time << std::endl;
         if (!config.viewer) {
@@ -1193,6 +1195,14 @@ void Simulator::SetObserveCallback(ObserveFn observe_fn) {
 
 bool Simulator::RequestScene(std::size_t index) {
     return impl_->RequestScene(index);
+}
+
+void Simulator::SetScenePrepareCallback(ScenePrepareFn fn) {
+    if (fn) {
+        auto activate = fn(impl_->model);
+        if (activate) activate();
+    }
+    impl_->scene_prepare_ = std::move(fn);
 }
 
 void Simulator::SetSceneChangedCallback(SceneChangedFn fn) {

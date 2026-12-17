@@ -122,6 +122,35 @@ void TestStall(const std::string &directory, StallSite site) {
         "physics timestep changed");
 }
 
+void TestScenePreparation(const std::string &directory) {
+    TestContext test;
+    context = &test;
+    const void *active = nullptr;
+    int activations = 0;
+    mujoco_sim::Simulator sim(directory + "/render_threading.yaml", "render_test", 1,
+        directory + "/render_threading.xml", {0.0}, {}, {}, false);
+    sim.SetScenePrepareCallback([&](const void *model) {
+        if (std::this_thread::get_id() != test.owner) {
+            std::unique_lock<std::mutex> lock(test.mutex);
+            const int before = test.steps;
+            Check(test.progress.wait_for(lock, std::chrono::seconds(2), [&] { return test.steps >= before + 10; }),
+                "scene preparation blocked physics");
+        }
+        return [&, model] {
+            active = model;
+            ++activations;
+        };
+    });
+    Check(activations == 1 && active, "initial observation resources not ready");
+    sim.SetObserveCallback([&](const auto &state, const auto &frame) {
+        Check(frame.model == active, "observation resources and physics model differ");
+        ObserveStep(state, frame);
+    });
+    Check(sim.RequestScene(0), "scene request rejected");
+    sim.Run(Command, [&] { return activations < 2; }, 4.0);
+    Check(activations == 2 && test.steps >= 10, "replacement was not prepared in the background");
+}
+
 void TestCloseAndDuration(const std::string &directory) {
     TestContext test;
     context = &test;
@@ -253,6 +282,7 @@ int main(int argc, char **argv) {
                 StallSite::kSwap, StallSite::kEvents}) {
             TestStall(argv[1], site);
         }
+        TestScenePreparation(argv[1]);
         TestCloseAndDuration(argv[1]);
         TestExceptions(argv[1]);
         std::cout << "render threading: PASS (graphics stalls, snapshots, input, lifecycle)\n";
