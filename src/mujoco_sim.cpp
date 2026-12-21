@@ -29,6 +29,7 @@
 #include <filesystem>  // NOLINT(build/c++17)
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -744,6 +745,7 @@ public:
         }
 
         mju_zero(data->qvel, model->nv);
+        for (int i = 0; i < model->neq; ++i) data->eq_active[i] = model->eq_active0[i];
         mj_forward(model, data);
         step_count_ = 0;
         target_pos_ = config.default_joint_pos;
@@ -1056,6 +1058,12 @@ Simulator::Simulator(const std::string &yaml_path,
 
 Simulator::~Simulator() {
     impl_->Cleanup();
+}
+
+void Simulator::ReleaseEquality(const std::string &name) {
+    const int id = mj_name2id(impl_->model, mjOBJ_EQUALITY, name.c_str());
+    if (id < 0) throw std::invalid_argument("unknown MuJoCo equality: " + name);
+    impl_->data->eq_active[id] = 0;
 }
 
 void Simulator::Reset() {
