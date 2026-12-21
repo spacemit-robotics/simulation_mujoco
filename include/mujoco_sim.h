@@ -151,7 +151,11 @@ public:
     /** @brief 重置仿真到初始状态 */
     void Reset();
 
-    /** @brief Disable a named equality until reset. Call only from the physics step callback. */
+    /**
+     * @brief Disable a named equality until reset.
+     * @throws std::logic_error outside this simulator's StepFn.
+     * @throws std::invalid_argument for an unknown name inside StepFn.
+     */
     void ReleaseEquality(const std::string &name);
 
     /** @brief Queue a configured scene (zero-based); applied between physics steps if compatible. */
