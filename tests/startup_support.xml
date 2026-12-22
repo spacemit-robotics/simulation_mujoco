@@ -1,0 +1,6 @@
+<mujoco>
+  <include file="render_threading.xml"/>
+  <equality>
+    <joint name="support" joint1="test_joint"/>
+  </equality>
+</mujoco>

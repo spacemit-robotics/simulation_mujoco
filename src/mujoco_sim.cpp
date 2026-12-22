@@ -29,6 +29,7 @@
 #include <filesystem>  // NOLINT(build/c++17)
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -37,6 +38,17 @@
 namespace fs = std::filesystem;
 
 namespace mujoco_sim {
+
+namespace {
+// Reject calls from other threads before touching any shared simulation state.
+thread_local const Simulator *active_step = nullptr;
+
+struct StepScope {
+    explicit StepScope(const Simulator *sim) : previous(std::exchange(active_step, sim)) {}
+    ~StepScope() { active_step = previous; }
+    const Simulator *previous;
+};
+}  // namespace
 
 // ==================== 常量定义 ====================
 
@@ -334,6 +346,7 @@ public:
         data = mj_makeData(model);
         model->opt.timestep = config.sim_dt;
         fs::current_path(old_cwd);
+        if (!data) throw std::runtime_error("could not allocate MuJoCo simulation data");
 
         // 检测浮动基座
         has_floating_base_ = model->nq > config.num_dof;
@@ -744,6 +757,7 @@ public:
         }
 
         mju_zero(data->qvel, model->nv);
+        for (int i = 0; i < model->neq; ++i) data->eq_active[i] = model->eq_active0[i];
         mj_forward(model, data);
         step_count_ = 0;
         target_pos_ = config.default_joint_pos;
@@ -1058,6 +1072,14 @@ Simulator::~Simulator() {
     impl_->Cleanup();
 }
 
+void Simulator::ReleaseEquality(const std::string &name) {
+    if (active_step != this)
+        throw std::logic_error("ReleaseEquality requires this simulator's StepFn");
+    const int id = mj_name2id(impl_->model, mjOBJ_EQUALITY, name.c_str());
+    if (id < 0) throw std::invalid_argument("unknown MuJoCo equality: " + name);
+    impl_->data->eq_active[id] = 0;
+}
+
 void Simulator::Reset() {
     impl_->Reset();
 }
@@ -1095,7 +1117,11 @@ void Simulator::Run(StepFn step_fn, std::function<bool()> continue_fn, double du
                     impl_->assist_enabled_ = impl_->initial_assist_;
                 }
                 if (step_fn) {
-                    auto cmd = step_fn(impl_->GetState());
+                    std::optional<SimControl> cmd;
+                    {
+                        StepScope scope(this);
+                        cmd = step_fn(impl_->GetState());
+                    }
                     if (cmd.has_value()) {
                         SetControl(cmd.value());
                     }

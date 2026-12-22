@@ -122,6 +122,50 @@ void TestStall(const std::string &directory, StallSite site) {
         "physics timestep changed");
 }
 
+void TestSupportReset(const std::string &directory) {
+    TestContext test;
+    context = &test;
+    mujoco_sim::Simulator sim(directory + "/render_threading.yaml", "render_test", 1,
+        directory + "/startup_support.xml", {0.0}, {10.0}, {1.0}, false);
+    auto rejected = [&]() {
+        try {
+            sim.ReleaseEquality("support");
+        } catch (const std::logic_error &) {
+            return true;
+        }
+        return false;
+    };
+    Check(rejected(), "released support before Run");
+    int step = 0;
+    sim.SetObserveCallback([&](const auto &, const mujoco_sim::ObserveFrame &frame) {
+        Check(rejected(), "released support from the observation callback");
+        const auto *data = static_cast<const mjData *>(frame.data);
+        Check(static_cast<bool>(data->eq_active[0]) == (step < 2), "wrong support state");
+        ++step;
+    });
+    for (int run = 0; run < 2; ++run) {
+        step = 0;
+        sim.Run([&](const mujoco_sim::SimState &state) {
+            if (step == 0) {
+                bool blocked = false;
+                std::thread other([&] { blocked = rejected(); });
+                other.join();
+                Check(blocked, "released support from another thread during StepFn");
+                try {
+                    sim.ReleaseEquality("missing");
+                    throw std::runtime_error("accepted an unknown equality name");
+                } catch (const std::invalid_argument &) {
+                    // The callback is valid, only the name is invalid.
+                }
+            }
+            if (step == 2) sim.ReleaseEquality("support");
+            return Command(state);
+        }, [&] { return step < 5; }, 2.0);
+        Check(step == 5, "support reset test did not finish");
+        Check(rejected(), "released support after Run");
+    }
+}
+
 void TestScenePreparation(const std::string &directory) {
     TestContext test;
     context = &test;
@@ -282,6 +326,7 @@ int main(int argc, char **argv) {
                 StallSite::kSwap, StallSite::kEvents}) {
             TestStall(argv[1], site);
         }
+        TestSupportReset(argv[1]);
         TestScenePreparation(argv[1]);
         TestCloseAndDuration(argv[1]);
         TestExceptions(argv[1]);
