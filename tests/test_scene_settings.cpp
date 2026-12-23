@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include "mujoco_sim.h"
 
@@ -73,6 +74,25 @@ void TestHangAssist(const std::string &dir) {
     // The assist carries the robot's own weight only: the scene's bodies are far heavier.
     Check(lowest > 0.98 && highest < 1.02, "the hang assist must hold the robot at assist_height");
     Check(Near(simulator.GetSimTime(), 500 * 0.002, 1e-9), "simulated time must advance by the scene's time step");
+}
+
+// A slow world can accumulate a sizeable wall-time lag. A lighter world must
+// not run seconds of control callbacks in a burst when it takes over.
+void TestPacingAfterStall(const std::string &dir) {
+    mujoco_sim::Simulator simulator(dir + "/scene_settings.yaml", "test", 2,
+        dir + "/scene_settings.xml", {0.0, 0.0}, {20.0, 20.0}, {1.0, 1.0}, true);
+    int steps = 0;
+    std::chrono::steady_clock::time_point resumed;
+    simulator.Run([&](const auto &) -> std::optional<mujoco_sim::SimControl> {
+        if (++steps == 1) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            resumed = std::chrono::steady_clock::now();
+        }
+        return std::nullopt;
+    }, [&] { return steps < 31; });
+    Check(Near(simulator.GetSimTime(), 31 * 0.002, 1e-9), "a stall must not skip simulation steps");
+    Check(std::chrono::steady_clock::now() - resumed >= std::chrono::milliseconds(45),
+        "after a stall, the simulator must not sprint ahead of the controller");
 }
 
 // Switch scenes while running: the robot's own weight, the scene's hang height, and no change of time step.
@@ -137,6 +157,7 @@ int main(int argc, char **argv) {
     try {
         TestSceneOverrides(argv[1]);
         TestHangAssist(argv[1]);
+        TestPacingAfterStall(argv[1]);
         TestSceneSwitch(argv[1]);
     } catch (const std::exception &error) {
         std::cerr << "FAILED: " << error.what() << std::endl;

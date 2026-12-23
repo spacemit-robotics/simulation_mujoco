@@ -1,0 +1,9 @@
+<mujoco>
+  <include file="auxiliary_actuators.xml"/>
+  <equality>
+    <weld name="fixed_box" body1="box" active="false"/>
+  </equality>
+  <custom>
+    <text name="detachable_tool" data="auxiliary_actuators.xml tool_bare.xml"/>
+  </custom>
+</mujoco>

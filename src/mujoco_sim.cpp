@@ -156,6 +156,10 @@ public:
     std::vector<ToolGeom> tool_geoms_;
     std::vector<std::pair<int, float>> geom_alpha_;
     bool tool_active_ = false;
+    std::unique_ptr<ToolModel> tool_;
+    mjModel *VisualModel() const { return tool_ ? tool_->VisualModel() : model; }
+    mjData *VisualData() const { return tool_ ? tool_->VisualData() : data; }
+
     int scene_key_ = -1;  // 名为 scene_init 的关键帧，没有时为 -1
 
     // 控制器状态
@@ -272,7 +276,15 @@ public:
             loader_->Release(std::move(next), false, "different sim_dt, start the simulator with it");
             return;
         }
-        if (!next->Transfer(model, data)) {
+        if (next->tool && !next->tool->Matches(config.num_dof, config.auxiliary.names)) {
+            loader_->Release(std::move(next), false, "tool does not match configured auxiliary joints");
+            return;
+        }
+        if (tool_ && tool_->Attached()) {
+            loader_->Release(std::move(next), false, "exit manipulation and release the tool first");
+            return;
+        }
+        if (!next->Transfer(model, data, tool_ || next->tool)) {
             std::cout << "[MuJoCo] kept current scene (incompatible robot or changed contact): "
                     << next->path << std::endl;
             loader_->Release(std::move(next), false);
@@ -280,11 +292,10 @@ public:
         }
         std::swap(model, next->model);
         std::swap(data, next->data);
-        BindTools(tool_active_);
-        // Transfer only accepts the same joint and actuator layout: re-resolve what follows the scene.
-        const int base_joint = FindFloatingBaseJoint();
-        base_body_id_ = has_floating_base_ && base_joint >= 0 ? model->jnt_bodyid[base_joint] : 1;
-        scene_key_ = mj_name2id(model, mjOBJ_KEY, "scene_init");
+        tool_.swap(next->tool);
+        BindTools(false);
+        ResolveLayout();
+        if (tool_) tool_->Project(data);
         gravity_compensation_ = RobotMass() * std::abs(model->opt.gravity[2]);
         if (settings != scene_configs_.end()) ApplySceneSettings(settings->second);
         SetActuationEnabled(control_enabled_);
@@ -296,7 +307,8 @@ public:
             return;
         }
 #if !defined(__riscv)
-        mj_copyData(next->front, model, data);
+        for (const auto &[id, alpha] : geom_alpha_) next->view->geom_rgba[4 * id + 3] = alpha;
+        mj_copyData(next->front, VisualModel(), VisualData());
         std::lock_guard<std::mutex> lock(snapshot_mutex_);
 #endif
         pending_view_ = std::move(next);  // K3 caller already holds data_mutex_.
@@ -458,7 +470,7 @@ public:
 
             mjv_makeScene(model, &scn, kMaxSceneObjects);
 #if !defined(__riscv)
-            mjr_makeContext(model, &con, mjFONTSCALE_100);
+            mjr_makeContext(VisualModel(), &con, mjFONTSCALE_100);
             gl_ready_ = true;
             // 渲染不读取物理线程会修改的 model/data。
             render_model_ = mj_copyModel(nullptr, model);
@@ -477,6 +489,12 @@ public:
 #endif
         }
 
+        tool_ = ToolModel::Prepare(config.xml_path, model, data);
+        if (tool_) {
+            if (!tool_->Matches(config.num_dof, config.auxiliary.names))
+                throw std::runtime_error("detachable tool requires configured auxiliary joints");
+            SwitchTool(false, true);
+        }
         PrintInfo();
     }
 
@@ -565,16 +583,17 @@ public:
     }
 
     void BindTools(bool active) {
+        const auto *visual = VisualModel();
         tool_geoms_.clear();
         geom_alpha_.clear();
-        for (int i = 0; i < model->ngeom; ++i) {
-            const char *name = mj_id2name(model, mjOBJ_GEOM, i);
+        for (int i = 0; i < visual->ngeom; ++i) {
+            const char *name = mj_id2name(visual, mjOBJ_GEOM, i);
             if (!name) continue;
             const std::string_view tag(name);
             const bool attached = tag.find("aux_active_") == 0;
             if (!attached && tag.find("aux_idle_") != 0) continue;
-            tool_geoms_.push_back({i, model->geom_contype[i], model->geom_conaffinity[i],
-                model->geom_rgba[4 * i + 3], attached});
+            tool_geoms_.push_back({i, visual->geom_contype[i], visual->geom_conaffinity[i],
+                visual->geom_rgba[4 * i + 3], attached});
         }
         geom_alpha_.reserve(tool_geoms_.size());
         tool_active_ = !active;
@@ -583,16 +602,35 @@ public:
 
     void SetTool(bool active) {
         if (tool_active_ == active) return;
+        auto *visual = VisualModel();
         tool_active_ = active;
         geom_alpha_.clear();
         for (const auto &geom : tool_geoms_) {
             const bool enabled = active == geom.active;
             const int i = geom.id;
-            model->geom_contype[i] = enabled ? geom.contype : 0;
-            model->geom_conaffinity[i] = enabled ? geom.affinity : 0;
-            model->geom_rgba[4 * i + 3] = enabled ? geom.alpha : 0.0F;
-            geom_alpha_.emplace_back(i, model->geom_rgba[4 * i + 3]);
+            visual->geom_contype[i] = enabled ? geom.contype : 0;
+            visual->geom_conaffinity[i] = enabled ? geom.affinity : 0;
+            visual->geom_rgba[4 * i + 3] = enabled ? geom.alpha : 0.0F;
+            geom_alpha_.emplace_back(i, visual->geom_rgba[4 * i + 3]);
         }
+    }
+
+    void SwitchTool(bool attach, bool reset = false) {
+        if (!tool_ || tool_->Attached() == attach) return;
+        if (attach && !reset && has_floating_base_ && (mju_norm3(data->qvel + base_dof_adr_) > 0.4 ||
+                mju_norm3(data->qvel + base_dof_adr_ + 3) > 1.0)) return;
+        if (attach) SetTool(true);
+        if (!tool_->Exchange(model, data, attach, reset)) {
+            if (attach) SetTool(false);
+            return;
+        }
+        if (!attach) SetTool(false);
+        ResolveLayout();
+        gravity_compensation_ = RobotMass() * std::abs(model->opt.gravity[2]);
+        SetActuationEnabled(control_enabled_);
+        tool_->Project(data);
+        std::cout << "[MuJoCo] tool " << (attach ? "attached" : "detached") << " nu=" << model->nu
+            << " robot_mass=" << RobotMass() << " t=" << data->time << std::endl;
     }
 
     void ResolveAuxiliary() {
@@ -623,7 +661,7 @@ public:
             }
         }
         if (found == 0) {
-            std::cout << "[MuJoCo] 模型不含附属执行器，附属关节不可用" << std::endl;
+            if (!tool_) std::cout << "[MuJoCo] 模型不含附属执行器，附属关节不可用" << std::endl;
             return;
         }
         if (found != count) {
@@ -838,14 +876,14 @@ public:
     void RenderLoop() {
         try {
             WindowInit();  // 本线程创建 X11 窗口 + GLX 上下文 + glXMakeCurrent
-            mjr_makeContext(model, &con, mjFONTSCALE_100);
+            mjr_makeContext(VisualModel(), &con, mjFONTSCALE_100);
             gl_ready_ = true;
             while (render_running_ && !should_close_) {
                 if (loader_) RefreshView();
                 {
                     std::lock_guard<std::mutex> lk(data_mutex_);
                     if (pending_view_) continue;
-                    mjv_updateScene(model, data, &opt, nullptr, &cam, mjCAT_ALL, &scn);
+                    mjv_updateScene(VisualModel(), VisualData(), &opt, nullptr, &cam, mjCAT_ALL, &scn);
                 }
                 mjrRect viewport = {0, 0, win_width_, win_height_};
                 if (overlay_) overlay_(&scn);
@@ -931,10 +969,12 @@ public:
     // ==================== 仿真控制 ====================
 
     void Reset() {
-        SetTool(false);
+        if (tool_) SwitchTool(false, true);
+        else SetTool(false);
         // 首先重置所有 qpos：场景带 scene_init 关键帧时取关键帧，否则取模型默认值
         mju_copy(data->qpos,
             scene_key_ >= 0 ? model->key_qpos + scene_key_ * model->nq : model->qpos0, model->nq);
+        if (tool_) tool_->ResetPose(data);
 
         // 设置浮动基座位置
         if (has_floating_base_) {
@@ -962,6 +1002,7 @@ public:
         mju_zero(data->qvel, model->nv);
         for (int i = 0; i < model->neq; ++i) data->eq_active[i] = model->eq_active0[i];
         mj_forward(model, data);
+        if (tool_) tool_->Project(data);
         step_count_ = 0;
         target_pos_ = config.default_joint_pos;
         target_vel_.assign(config.num_dof, 0.0);
@@ -1088,6 +1129,7 @@ public:
         ApplyAssistForce();
         ApplyControl();
         mj_step(model, data);
+        if (tool_) tool_->Project(data);
         step_count_++;
     }
 
@@ -1096,7 +1138,7 @@ public:
         // 画面允许丢帧；物理步进和通信不等待渲染方交换快照。
         std::unique_lock<std::mutex> lock(snapshot_mutex_, std::try_to_lock);
         if (!lock.owns_lock() || pending_view_) return;
-        mj_copyData(render_snapshot_, model, data);
+        mj_copyData(render_snapshot_, VisualModel(), VisualData());
         snapshot_alpha_ = geom_alpha_;
         snapshot_ready_ = true;
     }
@@ -1203,6 +1245,8 @@ public:
         frame.data = data;
         frame.base_body_id = base_body_id_;
         frame.geom_alpha = &geom_alpha_;
+        frame.visual_model = VisualModel();
+        frame.visual_data = VisualData();
         observe_fn_(GetState(), frame);
     }
 
@@ -1359,6 +1403,10 @@ void Simulator::Run(StepFn step_fn, std::function<bool()> continue_fn, double du
             }
 #endif
             next_step_time += step_period;
+            // A slow scene may fall far behind wall time. Never replay that backlog at
+            // full CPU speed against a controller that still runs on a real-time clock.
+            const auto finished = std::chrono::steady_clock::now();
+            if (finished - next_step_time > 2 * step_period) next_step_time = finished;
             std::this_thread::sleep_until(next_step_time);
         }
     };
@@ -1424,7 +1472,12 @@ SimState Simulator::GetState() const {
 
 void Simulator::SetControl(const SimControl &ctrl) {
     impl_->control_enabled_ = ctrl.enable;
-    if (!impl_->tool_geoms_.empty()) {
+    if (impl_->tool_) {
+        const bool requested = ctrl.enable && !ctrl.aux_target_pos.empty() &&
+            ctrl.aux_target_pos.size() == impl_->config.auxiliary.names.size();
+        if (!requested && impl_->tool_active_) impl_->aux_target_ = impl_->config.auxiliary.default_pos;
+        impl_->SwitchTool(requested);
+    } else if (!impl_->tool_geoms_.empty()) {
         if (!ctrl.enable || ctrl.aux_target_pos.empty()) {
             if (impl_->tool_active_) impl_->aux_target_ = impl_->config.auxiliary.default_pos;
             impl_->SetTool(false);
@@ -1459,7 +1512,7 @@ bool Simulator::RequestScene(std::size_t index) {
 
 void Simulator::SetScenePrepareCallback(ScenePrepareFn fn) {
     if (fn) {
-        auto activate = fn(impl_->model);
+        auto activate = fn(impl_->VisualModel());
         if (activate) activate();
     }
     impl_->scene_prepare_ = std::move(fn);

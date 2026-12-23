@@ -131,6 +131,9 @@ struct ObserveFrame {
     int base_body_id = -1;
     // Sparse visibility changes for independent render models. Valid only during the callback.
     const std::vector<std::pair<int, float>> *geom_alpha = nullptr;
+    // Renderers keep the scene mesh layout even when physics has detached a tool.
+    const void *visual_model = nullptr;
+    const void *visual_data = nullptr;
 };
 
 using ObserveFn = std::function<void(const SimState &, const ObserveFrame &)>;
