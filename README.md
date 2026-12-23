@@ -159,7 +159,7 @@ PC 构建另提供无需显示器的 CTest `mujoco_render_threading`，检查绘
 | `target_vel` | `std::vector<double>` | 目标关节速度 |
 | `kp` | `std::vector<double>` | 各关节 PD 刚度 |
 | `kd` | `std::vector<double>` | 各关节 PD 阻尼 |
-| `aux_target_pos` | `std::vector<double>` | 附属执行器的目标位置，顺序同 `AuxiliaryActuators::names`；为空时保持上一次目标 |
+| `aux_target_pos` | `std::vector<double>` | 附属执行器的目标位置，顺序同 `AuxiliaryActuators::names`。默认空值保持原目标，启用下述换装时空值收回工具 |
 
 **`AuxiliaryActuators`** — 身体 `num_dof` 个关节之外的执行器：
 
@@ -237,6 +237,8 @@ using StepFn = std::function<std::optional<SimControl>(const SimState &)>;
 4. **类型边界**：`SimState` / `SimControl` 是模块自有类型，不依赖任何外部数据结构。调用方负责在 SimState/SimControl 和其自身使用的数据类型之间做转换。
 5. **模型排布**：机器人的前 `num_dof` 个执行器依次对应 `num_dof` 个身体关节，关节在 `qpos` 中的位置按执行器的传动关节查找，不要求连续（例如手指关节夹在两条手臂之间）。浮动基座取首个执行器所在运动链根部的 free 关节。机器人重置在世界原点、朝向 +X，场景物体围绕原点布置。
 6. **附属执行器**：按 `names` 在模型中查找，须排在身体执行器之后并采用关节传动。模型一个都不含时这组执行器视为不存在（状态为空、目标被忽略），同一份机型配置可以配不带手的场景；只含一部分时构造失败。`enable=false` 时附属执行器同样松力。
+   - 场景可通过 geom 名称前缀选择换装功能。`aux_idle_` 表示空闲几何，`aux_active_` 表示工具几何。启用控制且提供整组附属目标时显示工具，目标为空或关闭控制时恢复空闲外观并将工具目标置回默认值。无前缀的几何保持原样。
+   - 非当前组关闭碰撞和显示，当前组恢复 XML 中原有掩码和透明度。观察回调可用 `geom_alpha` 同步渲染副本。两套几何共用一个已加载模型，切换保留关节、惯量、场景状态和时间轴。设置仅适用于本身带附属执行器的模型。
 7. **场景初始状态**：场景 XML 中名为 `scene_init` 的关键帧给出场景物体的初始 `qpos`（门的开度、物体的摆放）。关键帧须写满 `nq` 个值，其中机器人基座和关节的部分在重置时被 `init_height`、`default_joint_pos` 和附属执行器的 `default_pos` 覆盖。没有该关键帧时取模型默认值。
 8. **场景级参数**：`simulation.mujoco.scenes` 按场景文件名（不含目录）给出该场景专用的仿真参数，例如刚体多的场景用较大的步长保持实时。只能覆盖配置字段表中列出的六个参数，写了其他参数时构造失败。运行中切换场景时，新场景的初始高度和悬挂参数随之生效；`sim_dt` 与当前不同的场景不会切换，要在启动仿真时选择它。
 9. **悬挂保护的重力前馈**：按机器人自身的质量（浮动基座所在运动树）计算，不含场景中的其他刚体。

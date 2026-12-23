@@ -42,11 +42,25 @@ void TestResetAndTracking(const std::string &dir) {
     mujoco_sim::Simulator simulator(dir + "/auxiliary_actuators.yaml", "test", 2,
         dir + "/auxiliary_actuators.xml", default_pos, {20.0, 20.0}, {1.0, 1.0}, true, Fingers());
 
+    int steps = 0;
+    double previous_time = -1.0;
     double door = -1.0, box_x = -1.0;
     simulator.SetObserveCallback([&](const mujoco_sim::SimState &,
             const mujoco_sim::ObserveFrame &frame) {
         const auto *model = static_cast<const mjModel *>(frame.model);
         const auto *data = static_cast<const mjData *>(frame.data);
+        const int finger = mj_name2id(model, mjOBJ_GEOM, "aux_active_finger");
+        const int cover = mj_name2id(model, mjOBJ_GEOM, "aux_idle_cover");
+        const bool active = steps >= 400 && (steps < 600 || steps >= 700);
+        Check(data->time > previous_time, "changing tools must not rewind physics");
+        previous_time = data->time;
+        Check(finger >= 0 && cover >= 0 && (model->geom_contype[finger] != 0) == active &&
+            (model->geom_conaffinity[finger] != 0) == active &&
+            (model->geom_rgba[4 * finger + 3] > 0) == active &&
+            (model->geom_rgba[4 * cover + 3] > 0) != active, "tool visibility and collision mismatch");
+        Check(frame.geom_alpha && frame.geom_alpha->size() == 2, "missing tool visibility changes");
+        for (const auto &[id, alpha] : *frame.geom_alpha)
+            Check(alpha == model->geom_rgba[4 * id + 3], "inconsistent camera and physics tool");
         door = data->qpos[model->jnt_qposadr[mj_name2id(model, mjOBJ_JOINT, "door_joint")]];
         box_x = data->qpos[model->jnt_qposadr[mj_name2id(model, mjOBJ_JOINT, "box_joint")]];
         Check(frame.base_body_id == mj_name2id(model, mjOBJ_BODY, "base"),
@@ -63,7 +77,6 @@ void TestResetAndTracking(const std::string &dir) {
         Near(initial.base_pos[2], 1.0, 1e-12) && Near(initial.base_quat[0], 1.0, 1e-12),
         "robot base must reset to the origin at init_height");
 
-    int steps = 0;
     mujoco_sim::SimState last;
     simulator.Run([&](const mujoco_sim::SimState &state) -> std::optional<mujoco_sim::SimControl> {
         last = state;
@@ -74,7 +87,7 @@ void TestResetAndTracking(const std::string &dir) {
         control.kp = {20.0, 20.0};
         control.kd = {1.0, 1.0};
         // Auxiliary targets arrive later than the body command; the defaults hold until then.
-        if (steps >= 400) control.aux_target_pos = {-0.5, 0.4};
+        if (steps >= 400 && (steps < 600 || steps >= 700)) control.aux_target_pos = {-0.5, 0.4};
         if (steps == 399) {
             Check(Near(state.aux_joint_pos[0], 0.2, 0.05) && Near(state.aux_joint_pos[1], -0.3, 0.05),
                 "auxiliary joints must hold default_pos without a target");

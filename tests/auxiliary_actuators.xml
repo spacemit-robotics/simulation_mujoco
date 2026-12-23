@@ -10,13 +10,14 @@
     <body name="base" pos="0 0 1">
       <freejoint name="root"/>
       <geom type="box" size="0.15 0.15 0.15" mass="30"/>
+      <geom name="aux_idle_cover" type="sphere" size=".005" density="0" conaffinity="0" contype="0"/>
       <body name="link_a" pos="0 0.25 0">
         <joint name="joint_a" type="hinge" axis="0 1 0" damping="0.05" armature="0.01"/>
         <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02" mass="0.5"/>
         <!-- Auxiliary joint between the two body joints: qpos of the body joints is not contiguous. -->
         <body name="finger_a" pos="0 0 -0.2">
           <joint name="finger_a_joint" type="hinge" axis="0 1 0" range="-1 1" damping="0.01" armature="0.01"/>
-          <geom type="capsule" fromto="0 0 0 0 0 -0.05" size="0.01" mass="0.05"/>
+          <geom name="aux_active_finger" type="capsule" fromto="0 0 0 0 0 -0.05" size="0.01" mass="0.05"/>
         </body>
       </body>
       <body name="link_b" pos="0 -0.25 0">

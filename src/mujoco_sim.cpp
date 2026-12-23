@@ -32,6 +32,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -125,6 +126,7 @@ public:
     mjData *render_snapshot_ = nullptr;
     std::mutex snapshot_mutex_;
     bool snapshot_ready_ = false;
+    std::vector<std::pair<int, float>> snapshot_alpha_;
 #endif
     int win_width_ = kWindowWidth;
     int win_height_ = kWindowHeight;
@@ -144,6 +146,16 @@ public:
     std::vector<int> aux_qpos_adr_;
     std::vector<int> aux_dof_adr_;
     std::vector<double> aux_target_;
+    // The two tools share a wrist. Preserve the compiled body tree, solver state,
+    // controller mapping and scene time when switching their shapes.
+    struct ToolGeom {
+        int id, contype, affinity;
+        float alpha;
+        bool active;
+    };
+    std::vector<ToolGeom> tool_geoms_;
+    std::vector<std::pair<int, float>> geom_alpha_;
+    bool tool_active_ = false;
     int scene_key_ = -1;  // 名为 scene_init 的关键帧，没有时为 -1
 
     // 控制器状态
@@ -268,6 +280,7 @@ public:
         }
         std::swap(model, next->model);
         std::swap(data, next->data);
+        BindTools(tool_active_);
         // Transfer only accepts the same joint and actuator layout: re-resolve what follows the scene.
         const int base_joint = FindFloatingBaseJoint();
         base_body_id_ = has_floating_base_ && base_joint >= 0 ? model->jnt_bodyid[base_joint] : 1;
@@ -394,6 +407,7 @@ public:
 
         // 解析浮动基座、身体关节和附属执行器在模型中的位置
         ResolveLayout();
+        BindTools(false);
 
         // 检测执行器类型
         is_position_actuator_ = (config.num_dof > 0 && model->nu > 0 &&
@@ -548,6 +562,37 @@ public:
 
         scene_key_ = mj_name2id(model, mjOBJ_KEY, "scene_init");
         ResolveAuxiliary();
+    }
+
+    void BindTools(bool active) {
+        tool_geoms_.clear();
+        geom_alpha_.clear();
+        for (int i = 0; i < model->ngeom; ++i) {
+            const char *name = mj_id2name(model, mjOBJ_GEOM, i);
+            if (!name) continue;
+            const std::string_view tag(name);
+            const bool attached = tag.find("aux_active_") == 0;
+            if (!attached && tag.find("aux_idle_") != 0) continue;
+            tool_geoms_.push_back({i, model->geom_contype[i], model->geom_conaffinity[i],
+                model->geom_rgba[4 * i + 3], attached});
+        }
+        geom_alpha_.reserve(tool_geoms_.size());
+        tool_active_ = !active;
+        SetTool(active);
+    }
+
+    void SetTool(bool active) {
+        if (tool_active_ == active) return;
+        tool_active_ = active;
+        geom_alpha_.clear();
+        for (const auto &geom : tool_geoms_) {
+            const bool enabled = active == geom.active;
+            const int i = geom.id;
+            model->geom_contype[i] = enabled ? geom.contype : 0;
+            model->geom_conaffinity[i] = enabled ? geom.affinity : 0;
+            model->geom_rgba[4 * i + 3] = enabled ? geom.alpha : 0.0F;
+            geom_alpha_.emplace_back(i, model->geom_rgba[4 * i + 3]);
+        }
     }
 
     void ResolveAuxiliary() {
@@ -886,6 +931,7 @@ public:
     // ==================== 仿真控制 ====================
 
     void Reset() {
+        SetTool(false);
         // 首先重置所有 qpos：场景带 scene_init 关键帧时取关键帧，否则取模型默认值
         mju_copy(data->qpos,
             scene_key_ >= 0 ? model->key_qpos + scene_key_ * model->nq : model->qpos0, model->nq);
@@ -1051,6 +1097,7 @@ public:
         std::unique_lock<std::mutex> lock(snapshot_mutex_, std::try_to_lock);
         if (!lock.owns_lock() || pending_view_) return;
         mj_copyData(render_snapshot_, model, data);
+        snapshot_alpha_ = geom_alpha_;
         snapshot_ready_ = true;
     }
 
@@ -1061,6 +1108,7 @@ public:
             std::lock_guard<std::mutex> lock(snapshot_mutex_);
             if (snapshot_ready_) {
                 std::swap(render_data_, render_snapshot_);
+                for (const auto &[id, alpha] : snapshot_alpha_) render_model_->geom_rgba[4 * id + 3] = alpha;
                 snapshot_ready_ = false;
             }
         }
@@ -1154,6 +1202,7 @@ public:
         frame.model = model;
         frame.data = data;
         frame.base_body_id = base_body_id_;
+        frame.geom_alpha = &geom_alpha_;
         observe_fn_(GetState(), frame);
     }
 
@@ -1375,6 +1424,14 @@ SimState Simulator::GetState() const {
 
 void Simulator::SetControl(const SimControl &ctrl) {
     impl_->control_enabled_ = ctrl.enable;
+    if (!impl_->tool_geoms_.empty()) {
+        if (!ctrl.enable || ctrl.aux_target_pos.empty()) {
+            if (impl_->tool_active_) impl_->aux_target_ = impl_->config.auxiliary.default_pos;
+            impl_->SetTool(false);
+        } else if (ctrl.aux_target_pos.size() == impl_->aux_target_.size()) {
+            impl_->SetTool(true);
+        }
+    }
     if (!impl_->control_enabled_)
         return;
 

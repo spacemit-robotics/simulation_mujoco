@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mujoco_sim {
@@ -128,6 +129,8 @@ struct ObserveFrame {
     const void *model = nullptr;
     const void *data = nullptr;
     int base_body_id = -1;
+    // Sparse visibility changes for independent render models. Valid only during the callback.
+    const std::vector<std::pair<int, float>> *geom_alpha = nullptr;
 };
 
 using ObserveFn = std::function<void(const SimState &, const ObserveFrame &)>;
