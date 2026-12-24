@@ -1,5 +1,7 @@
 # --- 编译产物 ---
 build/
+evaluation/local.conf
+evaluation/policies/libvla/server.conf
 install/
 bin/
 lib/

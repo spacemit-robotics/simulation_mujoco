@@ -1,0 +1,202 @@
+# 机器人策略闭环评测
+
+PC 在 LIBERO 中仿真 Panda 机械臂，K3 运行策略。PC 发送两路相机图像、状态和任务指令，K3 返回动作。评测以环境判定的**任务成功率**为准，不需要机型应用、实机或本仓库的 C++ 实时仿真库。
+
+## 日常使用
+
+首次使用先[同步 SDK](#同步-sdk)，然后分别准备 [K3](#k3-准备) 和 [PC](#pc-准备)。配置完成后，在两端的 **SDK 根目录**各运行一条命令：
+
+**1. K3：启动策略**。看到 `smolvla ready` 后保留终端。
+
+```bash
+./output/staging/bin/start_policy.sh libero smolvla
+```
+
+**2. PC：启动仿真**。默认跑 LIBERO Spatial 第 0 题（把黑碗放到盘子上），1 个初态，每 10 步重规划。
+
+```bash
+./components/simulation/mujoco/evaluation/evaluate_policy.sh --render
+```
+
+- **无头**：去掉 `--render`，仍会离屏渲染两路相机供策略使用。加 `--record` 保存 MP4，可与预览同时使用。
+- **结果**：终端显示成功回合数和成功率，报告在 `components/simulation/mujoco/build/results/<时间>-<进程号>/`。
+- **换模型**：K3 按 Ctrl+C，将启动参数换为 `libero pi0` 或 `libero molmoact2`。PC 直连命令不变。
+- **换板**：PC 临时加 `--endpoint tcp://新板IP:28659`，或修改 `evaluation/local.conf`。新板需先配置并启动服务。
+- **结束**：PC 退出后 K3 仍然驻留，可多次连接。用完在 K3 按 Ctrl+C。正式计分前重启服务，重置随机数流。
+
+## 同步 SDK
+
+PC 和 K3 使用同一版评测代码。已有完整 SDK 且包含 `components/model_zoo/vla` 和 `components/simulation/mujoco/evaluation` 时跳过此步。新环境安装 Git 和 repo 后，在两端分别执行：
+
+```bash
+mkdir -p ~/spacemit_robot
+cd ~/spacemit_robot
+repo init -u https://github.com/spacemit-robotics/manifest.git -b main -g core,simulation,model_zoo_vla
+repo sync -j4
+```
+
+组选择只用于新的精简工作区；已有完整 SDK 不要重新缩减同步范围。若同名路径已是自行克隆的独立仓库，先核对本地分支和改动，勿直接覆盖。也支持[不拉 SDK 的独立构建](#可选独立构建)。
+
+## K3 准备
+
+### 1. 安装依赖
+
+在 Bianbu 上按 SDK 的 `build/README.md` 配置基础构建环境。以下命令均从 SDK 根目录执行。评测服务需要 CMake 3.18 以上、C++17、ZeroMQ 和 MessagePack。
+
+```bash
+sudo apt install build-essential cmake curl nlohmann-json3-dev cppzmq-dev libzmq3-dev libmsgpack-cxx-dev libyaml-cpp-dev libx11-dev
+```
+
+还需要**支持目标模型的 SpacemiT llama.cpp 开发包**和配套的 SPERT 运行库。可用系统包 `llama.cpp-tools-spacemit`、`spacemit-runtime`，也可使用配套的离线开发包。只装了 `llama-cli` 或旧版运行库并不够。系统安装后检查：
+
+```bash
+dpkg -L llama.cpp-tools-spacemit | grep -E '/(mtmd-vla.h|libsmt-vla.a)$'
+```
+
+必须同时有 `mtmd-vla.h`、`libsmt-vla.a`，并配齐同版本的 MTMD、llama、GGML 动态库。更换静态策略库后重新编译 `libvla`。
+
+### 2. 准备 LIBERO 权重
+
+在 **K3 的 SDK 根目录**按完整模型名下载一套权重，无需先编译：
+
+```bash
+bash components/model_zoo/vla/scripts/download_model.sh SmolVLA-LIBERO
+```
+
+`start_policy.sh <环境> <模型标识>` 按两个参数一起选权重。不能省略环境；用 `-h` 查看当前支持的组合。
+
+| VLA 下载用名 | 缓存子目录 | 评测启动参数 | 每次预测 | `--action-steps` |
+| --- | --- | --- | --- | --- |
+| `SmolVLA-LIBERO` | `smolvla_libero/` | `libero smolvla` | 50 × 7 | 1–50 |
+| `Pi0-LIBERO` | `pi0_libero/` | `libero pi0` | 50 × 7 | 1–50 |
+| `MolmoAct2-LIBERO` | `molmoact2_libero/` | `libero molmoact2` | 10 × 7 | 1–10 |
+
+`start_policy.sh` 只读取本地权重。每个子目录需要来自同一 LIBERO 检查点的 `model.gguf` 和 `mmproj.gguf`。SmolVLA Base、SO-101 不适用这里的 Panda 策略。
+
+下载和启动默认共用 `~/.cache/models/vla/`（设置了 `XDG_CACHE_HOME` 时替代 `~/.cache`）。可通过 `VLA_CACHE_DIR` 指定其他绝对路径。已有权重时跳过下载，启动时也可在下方配置中用 `model_root` 指定这些子目录的父目录，优先于环境变量。
+
+### 3. 编译
+
+```bash
+source build/envsetup.sh
+cd components/model_zoo/vla
+mm -j2
+cd ../../simulation/mujoco
+mm -j2 -DMUJOCO_BUILD_EVALUATION=ON
+cd "$SROBOTIS_ROOT"
+```
+
+先安装 `libvla` 到 SDK 的 `output/staging`，再由 MuJoCo 的可选目标链接该库。启动脚本和 `policy_server` 都安装到 `output/staging/bin/`。普通仿真默认不构建评测服务，无需安装 VLA；已启用过的构建目录可用 `-DMUJOCO_BUILD_EVALUATION=OFF` 关闭。
+
+**离线引擎**：若开发包在自定义前缀（如 `/opt/llama`，内含 `include/` 和 `lib/`），两条 `mm` 命令都追加 `-DVLA_ENGINE_PREFIX=/opt/llama`，并在下方配置中设置 `engine_prefix=/opt/llama`。使用系统包时无需配置该项。
+
+### 4. 配置策略服务
+
+```bash
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/spacemit/mujoco"
+mkdir -p "$config_dir"
+cp -i output/staging/share/mujoco/evaluation/server.conf.example "$config_dir/server.conf"
+```
+
+将 `$config_dir/server.conf`（默认 `~/.config/spacemit/mujoco/server.conf`）的 `bind` 改为 **K3 自己的局域网 IPv4**。默认只监听本机。示例：
+
+```ini
+bind=192.0.2.2
+port=28659
+workers=8
+```
+
+只在可信局域网使用；TCP 连接未加密。可选 `allow_ip=192.0.2.10` 限定 K3 看到的 PC 源地址（虚拟机 NAT 下通常为宿主机的出口地址）。服务一次只供一个评测客户端使用，脚本仅为当前进程设置动态库路径和加速后端。
+
+配置中的路径使用绝对路径，不展开 `~` 或变量。配置与权重不随 SDK 清理。
+
+## PC 准备
+
+### 1. 获取仿真环境
+
+Linux PC 需要 Git、Python 3.11（含 venv）、可用的 EGL 和 OpenGL 运行库。预览需要 Tkinter 和图形桌面，录像需安装 FFmpeg。PC 无需安装 llama 或编译 C++。以下示例使用 CPU 版 PyTorch：
+
+```bash
+cd components/simulation/mujoco
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.0 torchvision==0.27.0
+.venv/bin/python -m pip install -r evaluation/envs/libero.txt
+.venv/bin/hf download lerobot/libero-assets --repo-type dataset --local-dir "$HOME/.cache/libero/assets"
+```
+
+`hf-libero` 提供任务定义和初态，最后一条命令准备场景资产，不需要训练数据集。首次导入 LIBERO 若询问是否自定义数据目录，输入 `n` 使用默认路径。
+
+### 2. 指定板卡
+
+在 `components/simulation/mujoco` 下新建 `evaluation/local.conf`，填入与 K3 的 `bind` 和 `port` 一致的地址。以下是示例，不要照抄 IP。
+
+```ini
+endpoint=tcp://192.0.2.2:28659
+```
+
+默认使用仓库下的 `.venv/bin/python`，没有该环境时使用 `python3`。已有环境可在配置里加 `python=/绝对路径/bin/python`。两端配置均为 `key=value`，不加引号，不执行 Shell 表达式。
+
+回到 SDK 根目录按[日常使用](#日常使用)启动两端。PC 主动建立 TCP 连接，K3 在同一连接上回复，无需反向访问 PC、建立隧道或配置 SSH。
+
+## 评测选项
+
+以下 PC 示例均在 `components/simulation/mujoco` 目录执行。
+
+### 实时预览与录像
+
+默认无窗口、不录像。两种功能都用 PC 上的 Pillow ≥ 10.1。预览还需要可用的图形桌面和 Python 的 Tkinter、ImageTk；录像需要 PATH 中的 FFmpeg 支持 `libx264`。维持 `MUJOCO_GL=egl`，窗口直接显示仿真观测，不另建仿真场景。
+
+- `--render`：首帧就绪后并排显示外部和腕部视角。上方是任务和指令，下方是当前步数、最近一次预测耗时及已完成回合的成功率。等待策略返回时画面暂停，窗口不是可拖动的 3D 查看器。运行中按 Esc 或关闭窗口会中断评测。
+- `--record`：可在无桌面的 PC 上单独使用。按仿真时间以 20 fps 写入每回合的初始画面和每个控制步后的画面，包含终止帧，不录制沉降过程和等待时间。视频时长不能用来衡量真实推理速度。
+- 在 `episodes.jsonl` 的 `video` 字段查看相对路径，例如 `videos/0001-success.mp4`。编号按本次执行顺序从 1 开始。失败和超时也会保存；中断或编码异常时可能留下 `*-partial.mp4`，不作为已完成回合。
+
+### 批量运行与读数
+
+```bash
+# Spatial 全部 10 题 × 每题前 10 个初态。脚本必须显式指定 all，Python 入口默认全部。
+./evaluation/evaluate_policy.sh --task-ids all --episodes 10
+```
+
+- **任务**：默认顺序 0。可用 `--task-ids 0,3` 按指定顺序选题。每题从初态 0 开始，缺少初态或重复选题会报错，不循环填充。除 `spatial` 外还可选 `object`、`goal`、`long`（LIBERO-10）、`90`，必须显式给出 `--max-steps`，并单独确认权重适用。
+- **回合**：初态恢复后先执行 10 步空动作，不计入 Spatial 默认的 280 步预算。环境以 20 Hz 仿真，推理时暂停推进。两路 256 × 256 RGB8 各旋转 180° 一次，状态为末端位置、轴角和两个夹爪关节位置。动作是 3 维平移增量、3 维旋转增量和夹爪命令。
+- **初态复现**：仅恢复物理状态不能固定场景外观。构建、重置环境时用初态编号作为 `reset_seed`，与 K3 的策略种子分开。横评时逐回合对照 `state_sha256` 和 `first_rgb_sha256`（沉降后、旋转前的两幅原图）；不同渲染器也可能造成像素差异。
+- **重规划**：`--action-steps` 指定每次预测后执行的动作步数，默认 10 步，不能超过模型单次输出的步数。执行完指定步数后，策略根据最新观测重新预测。回合结束时丢弃剩余动作。切换回合不会重置策略随机数流，提前成功也会影响后续随机数位置。
+- **计分**：仅 `check_success()` 为真算成功。提前终止未成功、步数耗尽分别记为 `failure`、`timeout`。通信失败、无效动作或中断不算任务失败，程序非零退出，报告为 `incomplete`，不计算成功率。不要拼接重启前后的记录。
+- **文件**：`episodes.jsonl` 每行一个已结束回合，包含任务、初态编号及摘要、步数、结果和预测记录。`summary.json` 记录环境版本、模型目录和文件大小、种子、连接时已完成的预测数（`policy.predictions`，新服务为 0），以及分任务和总体结果。仅使用 `complete` 的报告，同条件比较还要核对任务和初态。
+- **计时**：`policy.load_ms` 是加载耗时。`timing.count` 包括第一笔请求；`timing.first` 单列，剩余请求统计均值和最近秩 P95。K3 的 `predict_ms` 只计 `Policy::Predict`，PC 的 `rtt_ms` 从发送到收到回复，包含推理。动作队列命中不计入预测次数。纯推理性能使用模型库的 `vla_predict --benchmark`。
+
+### 可选：由 PC 临时启停 K3 服务
+
+仅在希望 PC 代为启停时使用。K3 必须已按上述步骤安装脚本和模型，且未手动启动服务。要求 SSH 已核实主机密钥、支持免交互登录，板端有 `flock`。默认从 K3 用户主目录下的 `spacemit_robot/output/staging/bin` 启动。安装位置不同时，在 PC 的 `evaluation/local.conf` 设置 `k3_prefix=/实际路径/output/staging`（指向包含 `bin/` 的目录）。直连不使用该设置。
+
+```bash
+./evaluation/evaluate_policy.sh --k3 bianbu@192.0.2.2 --env libero --model smolvla --render
+```
+
+显式 `--endpoint` 或 `--k3` 优先于本机配置，二者互斥。也可在 `local.conf` 另设 `k3=bianbu@192.0.2.2`，仅在传入 `--model` 时启用 SSH；`host_key_alias` 可选，仅用于验证该 SSH 目标的身份。自动模式用 `--k3` 的 IP 和 `--port`（默认 28659），种子 `--seed` 默认 12345。PC 调用板端同一启动脚本，限制连接来源为 SSH 客户端，不绕过 `allow_ip`。评测结束或 Ctrl+C 时只停止本次服务。
+
+## 可选：独立构建
+
+没有 SDK 时，两端单独克隆 `simulation_mujoco`，K3 另拉取 `model-zoo-vla`。不需要 C++ 仿真库、X11 或 yaml-cpp，推理和通信依赖不变。在 K3 执行：
+
+```bash
+git clone https://github.com/spacemit-robotics/simulation_mujoco.git
+git clone https://github.com/spacemit-com/model-zoo-vla.git
+bash model-zoo-vla/scripts/download_model.sh SmolVLA-LIBERO
+cd simulation_mujoco
+cmake -S evaluation/policies/libvla -B build/policy -DCMAKE_BUILD_TYPE=Release \
+    -DVLA_SOURCE_DIR="$PWD/../model-zoo-vla" -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build/policy --target install -j2
+```
+
+已有 `libvla.so`、`vla_service.h` 和权重时，可省略第二个仓库和下载步骤，在新的构建目录将 `-DVLA_SOURCE_DIR=...` 换成 `-DCMAKE_PREFIX_PATH=/已有安装前缀`。K3 的配置和启动命令将 `./output/staging` 或 `output/staging` 换为 `$HOME/.local`；PC 直接在 `simulation_mujoco` 根目录按 [PC 准备](#pc-准备) 安装 Python 依赖，运行 `./evaluation/evaluate_policy.sh --render`。
+
+## 扩展和自测
+
+[环境](envs/libero.py)定义任务、初态、控制方式和成功条件。[策略适配器](policies/libvla/client.py)通过控制方式检查配对，管理历史、动作队列和通信。[评测循环](evaluate.py)每步只调用一次 `policy.act(obs)`，不要求策略使用语言、远端服务或批量输出。按环境或推理接口增加实现，在命令行入口接入；不要把具体模型分支放入回合循环。
+
+无板基础测试仅需 NumPy、pyzmq 和 msgpack。可视化测试使用 Pillow，录像集成测试另用 FFmpeg 和 ffprobe 解码计帧。缺少可选工具时对应测试会跳过。
+
+```bash
+python -m unittest discover -s evaluation/tests -v
+```

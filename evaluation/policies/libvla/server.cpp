@@ -1,0 +1,242 @@
+/**
+ * Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * @file server.cpp
+ * @brief Serve a resident LIBERO policy over a ZeroMQ TCP socket.
+ */
+#include <arpa/inet.h>
+#include <msgpack.hpp>
+#include <poll.h>
+#include <unistd.h>
+#include <vla_service.h>
+#include <zmq.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using Request = std::map<std::string, msgpack::object>;
+volatile std::sig_atomic_t stopping = 0;
+
+void stop(int) {
+    stopping = 1;
+}
+
+std::string ipv4(const std::string& text) {
+    in_addr addr{};
+    if (inet_pton(AF_INET, text.c_str(), &addr) != 1 || addr.s_addr == INADDR_ANY) {
+        throw std::invalid_argument("Expected a specific IPv4 address: " + text);
+    }
+    return text;
+}
+
+// The optional launcher owns stdin. A closed pipe ends only this server, even on a lost client.
+bool input_closed() {
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    if (poll(&input, 1, 0) <= 0) return false;
+    char byte;
+    return read(STDIN_FILENO, &byte, 1) <= 0;
+}
+
+double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+struct PolicyInfo {
+    std::string backend, model;
+    uint32_t seed = 12345;
+    uint64_t model_bytes = 0, mmproj_bytes = 0, predictions = 0;
+    double load_ms = 0;
+    MSGPACK_DEFINE_MAP(backend, model, seed, model_bytes, mmproj_bytes, predictions, load_ms);
+};
+
+uint64_t file_size(const std::string& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() <= 0) {
+        throw std::runtime_error("Missing or empty model file: " + path);
+    }
+    return static_cast<uint64_t>(file.tellg());
+}
+
+struct Prediction {
+    uint64_t id;
+    size_t steps;
+    std::vector<float> action;
+    double predict_ms;
+    std::string type = "predict";
+    MSGPACK_DEFINE_MAP(id, type, steps, action, predict_ms);
+};
+
+uint32_t number(const std::string& text) {
+    uint32_t value;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc() || result.ptr != end) {
+        throw std::invalid_argument("Invalid unsigned integer: " + text);
+    }
+    return value;
+}
+
+vla::Observation decode(const Request& req, bool smol) {
+    if (req.at("width").as<int>() != 256 || req.at("height").as<int>() != 256) {
+        throw std::invalid_argument("Expected 256x256 images");
+    }
+    vla::Observation obs;
+    obs.instruction = req.at("instruction").as<std::string>();
+    const auto state = req.at("state").as<std::vector<float>>();
+    if (obs.instruction.empty() || state.size() != 8 ||
+        !std::all_of(state.begin(), state.end(), [](float x) { return std::isfinite(x); })) {
+        throw std::invalid_argument("Expected an instruction and eight finite state values");
+    }
+    obs.state["state"] = state;
+    const auto images = req.at("cameras").as<Request>();
+    if (images.size() != 2) {
+        throw std::invalid_argument("Expected two cameras");
+    }
+    for (const auto* key : {smol ? "camera1" : "agent", smol ? "camera2" : "wrist"}) {
+        const auto& image = images.at(key);
+        if (image.type != msgpack::type::BIN || image.via.bin.size != 256 * 256 * 3) {
+            throw std::invalid_argument("Expected packed RGB8 frames");
+        }
+        // The caller keeps the unpacked message alive until Predict returns.
+        obs.cameras[key] = {reinterpret_cast<const uint8_t*>(image.via.bin.ptr), image.via.bin.size, 256, 256};
+    }
+    return obs;
+}
+
+msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, PolicyInfo& info) {
+    uint64_t id = 0;
+    msgpack::sbuffer reply;
+    try {
+        const msgpack::unpack_limit limits(8, 8, 4096, 256 * 256 * 3, 0, 3);
+        size_t offset = 0;
+        const auto message = msgpack::unpack(static_cast<const char*>(packet.data()), packet.size(), offset,
+                                            nullptr, nullptr, limits);
+        const auto req = message.get().as<Request>();
+        id = req.at("id").as<uint64_t>();
+        if (offset != packet.size()) {
+            throw std::invalid_argument("Unexpected trailing data");
+        }
+        const auto type = req.at("type").as<std::string>();
+        if (type == "hello") {
+            msgpack::packer<msgpack::sbuffer> pack(reply);
+            pack.pack_map(3).pack("id").pack(id).pack("type").pack(type).pack("policy").pack(info);
+        } else if (type == "predict") {
+            const auto obs = decode(req, info.backend == "smolvla");
+            const auto start = Clock::now();
+            auto chunk = policy.Predict(obs);
+            const double ms = elapsed_ms(start);
+            ++info.predictions;
+            auto& action = chunk.fields.at("action");
+            if (chunk.steps != (info.backend == "molmoact2_libero" ? 10u : 50u) || action.size() != chunk.steps * 7 ||
+                !std::all_of(action.begin(), action.end(), [](float x) { return std::isfinite(x); })) {
+                throw std::runtime_error("Invalid LIBERO action chunk");
+            }
+            msgpack::pack(reply, Prediction{id, chunk.steps, std::move(action), ms});
+        } else {
+            throw std::invalid_argument("Unknown request type");
+        }
+    } catch (const std::exception& error) {
+        reply.clear();
+        msgpack::packer<msgpack::sbuffer> pack(reply);
+        pack.pack_map(2).pack("id").pack(id).pack("error").pack(std::string(error.what()));
+    }
+    return reply;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        PolicyInfo info;
+        uint32_t port = 28659;
+        std::string address = "127.0.0.1", allowed;
+        bool exit_on_eof = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string key = argv[i];
+            if (key == "--exit-on-eof") {
+                exit_on_eof = true;
+                continue;
+            }
+            if (i + 1 == argc) {
+                throw std::invalid_argument("Missing value for " + key);
+            }
+            const std::string value = argv[++i];
+            if (key == "--backend") {
+                info.backend = value;
+            } else if (key == "--model-dir") {
+                info.model = value;
+            } else if (key == "--bind") {
+                address = ipv4(value);
+            } else if (key == "--allow-ip") {
+                allowed = ipv4(value);
+            } else if (key == "--port") {
+                port = number(value);
+            } else if (key == "--seed") {
+                info.seed = number(value);
+            } else {
+                throw std::invalid_argument("Unknown option: " + key);
+            }
+        }
+        if ((info.backend != "pi0_libero" && info.backend != "smolvla" && info.backend != "molmoact2_libero") ||
+            info.model.empty() || !port || port > 65535) {
+            throw std::invalid_argument("Usage: policy_server --backend pi0_libero|smolvla|molmoact2_libero "
+                                        "--model-dir DIR [--seed N] [--bind IPv4] [--port N] "
+                                        "[--allow-ip IPv4] [--exit-on-eof]");
+        }
+
+        vla::ModelConfig config;
+        config.backend = info.backend;
+        config.noise_seed = info.seed;
+        config.assets = info.model + "/model.gguf";
+        config.auxiliary = info.model + "/mmproj.gguf";
+        info.model_bytes = file_size(config.assets);
+        info.mmproj_bytes = file_size(config.auxiliary);
+        const auto endpoint = "tcp://" + address + ":" + std::to_string(port);
+        std::signal(SIGINT, stop);
+        std::signal(SIGTERM, stop);
+        zmq::context_t context(1);
+        zmq::socket_t socket(context, zmq::socket_type::rep);
+        socket.set(zmq::sockopt::linger, 0);
+        socket.set(zmq::sockopt::rcvtimeo, 500);
+        socket.set(zmq::sockopt::maxmsgsize, int64_t{1024 * 1024});
+        if (!allowed.empty() &&
+            zmq_setsockopt(socket.handle(), ZMQ_TCP_ACCEPT_FILTER, allowed.data(), allowed.size()) < 0) {
+            throw zmq::error_t();
+        }
+        socket.bind(endpoint);
+        const auto start = Clock::now();
+        auto policy = vla::LoadPolicy(config);
+        info.load_ms = elapsed_ms(start);
+        std::cout << info.backend << " ready on " << endpoint << " (" << info.load_ms << " ms)" << std::endl;
+
+        while (!stopping && !(exit_on_eof && input_closed())) {
+            zmq::message_t packet;
+            if (socket.recv(packet, zmq::recv_flags::none)) {
+                const auto reply = respond(packet, *policy, info);
+                socket.send(zmq::buffer(reply.data(), reply.size()), zmq::send_flags::none);
+            }
+        }
+    } catch (const zmq::error_t& e) {
+        if (stopping && e.num() == EINTR) return 0;
+        std::cerr << e.what() << std::endl;
+        return 1;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,10 @@
+# Copy to ~/.config/spacemit/mujoco/server.conf and set bind to the K3 LAN address.
+bind=127.0.0.1
+port=28659
+workers=8
+# Default: ~/.cache/models/vla. Overrides must be absolute paths.
+#model_root=/data/models/vla
+# Optional: prefix containing lib/ for an offline llama build.
+#engine_prefix=/opt/llama
+# Optional: restrict connections to the PC address as seen by the K3.
+#allow_ip=192.0.2.10
