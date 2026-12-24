@@ -35,6 +35,12 @@ else()
 endif()
 
 option(BUILD_EXAMPLES "Build example programs" ON)
+option(MUJOCO_BUILD_EVALUATION "Build the LIBERO policy server with libvla" OFF)
+
+# Only the optional policy service needs libvla, ZeroMQ and MessagePack.
+if(MUJOCO_BUILD_EVALUATION)
+    add_subdirectory(evaluation/policies/libvla)
+endif()
 
 # ============================================================================
 # 库：mujoco_sim
