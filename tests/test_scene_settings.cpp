@@ -113,7 +113,7 @@ void TestSceneSwitch(const std::string &dir) {
     std::ofstream(work / "slow.xml") << plain;
     std::ofstream(work / "robot.yaml") << "simulation:\n  mujoco:\n    sim_dt: 0.001\n    viewer: false\n"
         "    init_height: 1.0\n    assist_height: 1.0\n"
-        "    scene_files: [plain.xml, heavy.xml, slow.xml]\n    scenes:\n"
+        "    scene_files: [plain.xml, absent.xml, heavy.xml, slow.xml]\n    scenes:\n"
         "      heavy.xml: {assist_height: 1.1}\n      slow.xml: {sim_dt: 0.002}\n";
 
     std::string active = "plain.xml";
@@ -139,7 +139,7 @@ void TestSceneSwitch(const std::string &dir) {
         request(2);
         Check(active == "plain.xml", "a scene with another time step must not replace the running one");
         request(1);
-        Check(active == "heavy.xml", "a compatible scene must replace the running one");
+        Check(active == "heavy.xml", "an uninstalled scene must not occupy a menu slot");
         Check(Near(simulator.GetConfig().sim_dt, 0.001, 1e-12), "the time step must not change while running");
         run(2.0);
     }

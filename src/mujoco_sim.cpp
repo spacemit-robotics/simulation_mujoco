@@ -375,10 +375,12 @@ public:
         // 加载 mujoco 自己的仿真参数
         config = MujocoConfig::FromYaml(yaml_path, robot_name, num_dof, xml_path);
         config.xml_path = fs::absolute(xml_path).lexically_normal().string();
-        scene_files_ = ReadSceneFiles(yaml_path);
-        for (const auto &file : scene_files_) {
+        // Optional scene packs may not be installed. Offer only loadable paths in the menu.
+        scene_files_.clear();
+        for (const auto &file : ReadSceneFiles(yaml_path)) {
             const auto path = fs::path(config.xml_path).parent_path() / file;
-            if (fs::exists(path)) {
+            if (fs::is_regular_file(path)) {
+                scene_files_.push_back(file);
                 scene_configs_.emplace(file,
                     MujocoConfig::FromYaml(yaml_path, robot_name, num_dof, path.string()));
             }
