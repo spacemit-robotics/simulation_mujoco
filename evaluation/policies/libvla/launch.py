@@ -14,6 +14,7 @@ from contextlib import contextmanager
 
 BACKENDS = {
     "libero": {"smolvla": "smolvla", "pi0": "pi0_libero", "molmoact2": "molmoact2_libero"},
+    "locomanilab": {"gr00t-n1.7": "gr00t_n17"},
 }
 
 

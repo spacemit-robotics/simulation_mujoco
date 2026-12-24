@@ -10,6 +10,7 @@ die() { echo "$*" >&2; exit 1; }
 usage() {
     echo "Usage: $0 ENV MODEL [--bind IPv4] [--port N] [--seed N]"
     echo "Supported: libero {smolvla|pi0|molmoact2}"
+    echo "           locomanilab gr00t-n1.7"
     echo "Example: $0 libero smolvla"
     echo "Configuration: $config"
 }
@@ -22,6 +23,7 @@ case "$1:$2" in
     libero:smolvla)   name=SmolVLA-LIBERO;   folder=smolvla_libero;   backend=smolvla ;;
     libero:pi0)       name=Pi0-LIBERO;       folder=pi0_libero;       backend=pi0_libero ;;
     libero:molmoact2) name=MolmoAct2-LIBERO; folder=molmoact2_libero; backend=molmoact2_libero ;;
+    locomanilab:gr00t-n1.7) name=GR00T-N1.7-LocoManiLab-G1; folder=gr00t_n17; backend=gr00t_n17 ;;
     *) echo "Unsupported evaluation policy: $1 $2" >&2; usage >&2; exit 2 ;;
 esac
 shift 2

@@ -1,5 +1,6 @@
 # --- 编译产物 ---
 build/
+/output/envs/
 evaluation/local.conf
 evaluation/policies/libvla/server.conf
 install/
