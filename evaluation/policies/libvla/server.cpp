@@ -79,8 +79,9 @@ struct Prediction {
     std::vector<float> action;
     double predict_ms;
     std::string instance_id;
+    uint64_t predictions;
     std::string type = "predict";
-    MSGPACK_DEFINE_MAP(id, type, steps, action, predict_ms, instance_id);
+    MSGPACK_DEFINE_MAP(id, type, steps, action, predict_ms, instance_id, predictions);
 };
 
 uint32_t number(const std::string& text) {
@@ -145,17 +146,21 @@ msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, Poli
             msgpack::packer<msgpack::sbuffer> pack(reply);
             pack.pack_map(3).pack("id").pack(id).pack("type").pack(type).pack("policy").pack(info);
         } else if (type == "predict") {
+            if (req.at("predictions").as<uint64_t>() != info.predictions) {
+                throw std::runtime_error("Unexpected prediction sequence; another client used this policy");
+            }
             const auto obs = decode(req, info.backend == "smolvla");
+            // Even a failed Predict may consume the shared random stream.
+            ++info.predictions;
             const auto start = Clock::now();
             auto chunk = policy.Predict(obs);
             const double ms = elapsed_ms(start);
-            ++info.predictions;
             auto& action = chunk.fields.at("action");
             if (chunk.steps != (info.backend == "molmoact2_libero" ? 10u : 50u) || action.size() != chunk.steps * 7 ||
                 !std::all_of(action.begin(), action.end(), [](float x) { return std::isfinite(x); })) {
                 throw std::runtime_error("Invalid LIBERO action chunk");
             }
-            msgpack::pack(reply, Prediction{id, chunk.steps, std::move(action), ms, info.instance_id});
+            msgpack::pack(reply, Prediction{id, chunk.steps, std::move(action), ms, info.instance_id, info.predictions});
         } else {
             throw std::invalid_argument("Unknown request type");
         }

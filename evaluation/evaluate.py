@@ -7,7 +7,7 @@ import argparse
 import json
 import math
 import sys
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 from statistics import fmean
 
@@ -143,12 +143,9 @@ def main():
     ids = None if args.task_ids == "all" else [int(i) for i in args.task_ids.split(",")]
     env = Libero(args.suite, ids, args.episodes, args.max_steps or 280)
     seed = args.seed if args.seed is not None else 12345
-    service = (managed_server(args.k3, args.env, args.model, args.port or 28659, seed) if args.k3
-               else nullcontext(args.endpoint))
-    with service as endpoint:
-        print(f"Connecting to policy server at {endpoint}", flush=True)
-        policy = RemotePolicy(endpoint, args.action_steps, args.timeout_ms)
-        result = evaluate(env, policy, args.output, render=args.render, record=args.record)
+    service = managed_server(args.k3, args.env, args.model, args.port or 28659, seed) if args.k3 else None
+    policy = RemotePolicy(args.endpoint, args.action_steps, args.timeout_ms, service=service)
+    result = evaluate(env, policy, args.output, render=args.render, record=args.record)
     print(f'Success: {result["successes"]}/{result["completed"]} ({result["success_rate"]:.1%})')
     print(args.output / "summary.json")
 

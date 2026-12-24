@@ -4,6 +4,7 @@
 
 import math
 from collections import deque
+from contextlib import ExitStack
 from time import perf_counter
 
 import msgpack
@@ -12,8 +13,10 @@ import zmq
 
 
 class RemotePolicy:
-    def __init__(self, endpoint, action_steps, timeout_ms):
+    def __init__(self, endpoint, action_steps, timeout_ms, *, service=None):
         self.endpoint = endpoint
+        self.service = service
+        self.resources = ExitStack()
         self.action_steps = action_steps
         self.timeout_ms = timeout_ms
         self.socket = None
@@ -24,7 +27,11 @@ class RemotePolicy:
     def connect(self, control):
         if control != "libero/panda/osc_pose":
             raise ValueError(f"Unsupported libvla controller: {control}")
+        if self.service is not None:
+            self.endpoint = self.resources.enter_context(self.service)
+        print(f"Connecting to policy server at {self.endpoint}", flush=True)
         self.socket = zmq.Context.instance().socket(zmq.REQ)
+        self.resources.callback(self.socket.close, linger=0)
         self.socket.setsockopt(zmq.SNDTIMEO, self.timeout_ms)
         self.socket.setsockopt(zmq.RCVTIMEO, self.timeout_ms)
         self.socket.setsockopt(zmq.MAXMSGSIZE, 65536)
@@ -33,6 +40,9 @@ class RemotePolicy:
         self.info = hello["policy"]
         if not isinstance(self.info.get("instance_id"), str) or not self.info["instance_id"]:
             raise ValueError("Missing policy server instance ID")
+        self.predictions = self.info.get("predictions")
+        if type(self.predictions) is not int or self.predictions < 0:
+            raise ValueError("Invalid initial prediction sequence")
         backend = self.info["backend"]
         self.horizon = {"pi0_libero": 50, "smolvla": 50, "molmoact2_libero": 10}[backend]
         if not 1 <= self.action_steps <= self.horizon:
@@ -77,9 +87,14 @@ class RemotePolicy:
                 raise ValueError("Expected eight finite state values")
             reply, rtt_ms = self._exchange(
                 "predict", instruction=obs["instruction"], state=state.tolist(), cameras=cameras, width=256, height=256,
+                predictions=self.predictions,
             )
             if reply.get("instance_id") != self.info["instance_id"]:
                 raise RuntimeError("Policy server instance changed or missing; restart the evaluation")
+            count = reply.get("predictions")
+            if type(count) is not int or count != self.predictions + 1:
+                raise RuntimeError("Unexpected prediction sequence; restart the evaluation")
+            self.predictions = count
             actions = np.asarray(reply["action"], dtype=np.float32)
             if reply["steps"] != self.horizon or actions.shape != (self.horizon * 7,) or not np.isfinite(actions).all():
                 raise ValueError("Invalid action chunk")
@@ -91,6 +106,6 @@ class RemotePolicy:
         return self.actions.popleft()
 
     def close(self):
-        if self.socket is not None:
-            self.socket.close(linger=0)
-            self.socket = None
+        # Close the socket and wait for any managed server before publishing a score.
+        self.resources.close()
+        self.socket = None

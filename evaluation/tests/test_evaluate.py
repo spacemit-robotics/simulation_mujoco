@@ -209,6 +209,40 @@ class EvaluationTest(unittest.TestCase):
         self.assertNotIn("success_rate", report)
         self.assertNotIn("success_rate", report["tasks"]["0"])
 
+    def test_managed_service_exit_controls_final_score(self):
+        endpoint = "tcp://192.0.2.2:28659"
+        self.env.control = Libero.control
+        self.env.cases = self.env.cases[:1]
+        self.env.step.side_effect = None
+        self.env.step.return_value = (1, "success")
+        hello = dict(id=1, type="hello", policy=dict(backend="smolvla", instance_id="a", predictions=0))
+        for status in (1, 0):
+            output = self.output / str(status)
+            args = ["evaluate.py", "--env", "libero", "--policy", "libvla", "--suite", "spatial",
+                    "--k3", "192.0.2.2", "--model", "smolvla", "--output", str(output)]
+            child = [sys.executable, "-c", f"import sys; print('smolvla ready on {endpoint} (1 ms)', flush=True); "
+                     f"sys.stdin.read(); sys.exit({status})"]
+            with self.subTest(status=status), patch.object(sys, "argv", args), \
+                    patch("envs.libero.Libero", return_value=self.env), \
+                    patch("policies.libvla.launch.server_command", return_value=(child, endpoint)), \
+                    patch("policies.libvla.client.zmq.Context") as context, \
+                    patch.object(RemotePolicy, "act", return_value=0):
+                context.instance.return_value.socket.return_value.recv.return_value = msgpack.packb(hello)
+                if status:
+                    with self.assertRaisesRegex(RuntimeError, "exited with status 1"):
+                        main()
+                else:
+                    main()
+                report = json.loads((output / "summary.json").read_text())
+                self.assertEqual(report["completed"], 1)
+                if status:
+                    self.assertEqual(report["status"], "incomplete")
+                    self.assertIn("exited with status 1", report["error"])
+                    self.assertNotIn("success_rate", report)
+                    self.assertNotIn("success_rate", report["tasks"]["0"])
+                else:
+                    self.assertEqual((report["status"], report["success_rate"]), ("complete", 1.0))
+
     def test_timing_excludes_first_and_uses_nearest_rank(self):
         calls = [{"predict_ms": i, "rtt_ms": i + 1} for i in [999, *range(1, 21)]]
         result = timings(calls)
@@ -366,7 +400,7 @@ class ClientTest(unittest.TestCase):
         with patch("policies.libvla.client.zmq.Context") as context:
             self.socket = context.instance.return_value.socket.return_value
             self.socket.recv.return_value = msgpack.packb(
-                dict(id=1, type="hello", policy=dict(backend=backend, instance_id="a"))
+                dict(id=1, type="hello", policy=dict(backend=backend, instance_id="a", predictions=7))
             )
             policy.connect(Libero.control)
         return policy
@@ -375,13 +409,15 @@ class ClientTest(unittest.TestCase):
         for backend, interval in (("pi0_libero", 25), ("smolvla", 10)):
             policy = self.connect(backend, interval)
             self.socket.recv.side_effect = [
-                msgpack.packb(dict(type="predict", id=i, instance_id="a", action=[i] * 350, steps=50, predict_ms=3.0))
+                msgpack.packb(dict(type="predict", id=i, instance_id="a", predictions=6 + i,
+                                   action=[i] * 350, steps=50, predict_ms=3.0))
                 for i in range(2, 5)
             ]
             for _ in range(interval):
                 self.assertEqual(policy.act(self.obs)[0], 2)
             self.assertEqual(len(policy.requests), 1)
             request = msgpack.unpackb(self.socket.send.call_args.args[0])
+            self.assertEqual(request["predictions"], 7)
             a, b = ("agent", "wrist") if backend == "pi0_libero" else ("camera1", "camera2")
             self.assertEqual(request["cameras"][a][:3], bytes([10, 20, 30]))
             self.assertEqual(request["cameras"][b][:3], bytes([11, 21, 31]))
@@ -389,9 +425,17 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(policy.act(self.obs)[0], 3)
             policy.reset({})
             self.assertEqual(policy.act(self.obs)[0], 4)
+            self.assertEqual(msgpack.unpackb(self.socket.send.call_args.args[0])["predictions"], 9)
+            self.assertEqual(policy.info["predictions"], 7)
             self.assertEqual(len(policy.requests), 1)
 
     def test_server_restart_invalidates_score(self):
+        self.check_discontinuity("b", 2, "instance changed")
+
+    def test_interleaved_predictions_invalidate_score(self):
+        self.check_discontinuity("a", 3, "prediction sequence")
+
+    def check_discontinuity(self, instance, predictions, error):
         env = Mock(control=Libero.control, info={}, max_steps=2, cases=[{"task": 0, "id": "0"}])
         env.reset.return_value = self.obs
         env.step.return_value = (self.obs, None)
@@ -399,11 +443,11 @@ class ClientTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch("policies.libvla.client.zmq.Context") as context:
             output = Path(tmp) / "results"
             context.instance.return_value.socket.return_value.recv.side_effect = [
-                msgpack.packb(dict(id=1, type="hello", policy=dict(backend="smolvla", instance_id="a"))),
-                msgpack.packb(dict(id=2, instance_id="a", **chunk)),
-                msgpack.packb(dict(id=3, instance_id="b", **chunk)),
+                msgpack.packb(dict(id=1, type="hello", policy=dict(backend="smolvla", instance_id="a", predictions=0))),
+                msgpack.packb(dict(id=2, instance_id="a", predictions=1, **chunk)),
+                msgpack.packb(dict(id=3, instance_id=instance, predictions=predictions, **chunk)),
             ]
-            with self.assertRaisesRegex(RuntimeError, "instance changed"):
+            with self.assertRaisesRegex(RuntimeError, error):
                 evaluate(env, RemotePolicy("tcp://127.0.0.1:1234", 1, 100), output)
             report = json.loads((output / "summary.json").read_text())
             self.assertEqual((report["status"], report["completed"]), ("incomplete", 0))
@@ -430,7 +474,7 @@ class ClientTest(unittest.TestCase):
             self.connect("molmoact2_libero", 25)
         for override in ({"action": []}, {"steps": 9}, {"action": [float("nan")] * 70}, {"id": 7}, {"type": "hello"}):
             policy = self.connect("molmoact2_libero", 10)
-            reply = dict(type="predict", id=2, instance_id="a", steps=10, action=[0] * 70, predict_ms=1)
+            reply = dict(type="predict", id=2, instance_id="a", predictions=8, steps=10, action=[0] * 70, predict_ms=1)
             self.socket.recv.return_value = msgpack.packb({**reply, **override})
             with self.assertRaises(ValueError):
                 policy.act(self.obs)
