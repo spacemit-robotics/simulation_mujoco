@@ -74,6 +74,8 @@ def evaluate(env, policy, output, *, render=False, record=False):
                         break
 
                 row = dict(case, outcome=outcome, steps=step, requests=calls)
+                if "genuine_min_steps" in case:
+                    row["genuine"] = outcome == "success" and step >= case["genuine_min_steps"]
                 if record:
                     row["video"] = viewer.finish_video(outcome)
                 print(json.dumps(row, allow_nan=False), file=log, flush=True)
@@ -82,6 +84,8 @@ def evaluate(env, policy, output, *, render=False, record=False):
                 for entry in (task, report):
                     entry["completed"] += 1
                     entry["successes"] += int(outcome == "success")
+                    if "genuine" in row:
+                        entry["genuine_successes"] = entry.get("genuine_successes", 0) + int(row["genuine"])
                 print(f'{report["completed"]}/{len(cases)} {case["id"]}: {outcome} ({step} steps)', flush=True)
                 del report["current_case"]
                 if viewer:
@@ -93,6 +97,8 @@ def evaluate(env, policy, output, *, render=False, record=False):
 
     for entry in [report, *report["tasks"].values()]:
         entry["success_rate"] = entry["successes"] / entry["completed"]
+        if "genuine_successes" in entry:
+            entry["genuine_success_rate"] = entry["genuine_successes"] / entry["completed"]
     report.update(status="complete", timing=timings(requests))
     write_summary(output, report)
     return report
@@ -108,14 +114,14 @@ def positive(value):
 def main():
     from policies.libvla.launch import BACKENDS, managed_server
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env", required=True, choices=["libero"])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--env", required=True, choices=list(BACKENDS))
     parser.add_argument("--policy", required=True, choices=["libvla"])
-    parser.add_argument("--suite", required=True, choices=["spatial", "object", "goal", "long", "90"])
+    parser.add_argument("--suite", help="LIBERO: spatial (default), object, goal, long, 90; LocoManiLab: atomic/seen")
     parser.add_argument("--task-ids", default="all", help="Comma-separated zero-based task IDs or all (default)")
     parser.add_argument("--episodes", type=positive, default=10, help="Initial states per task")
-    parser.add_argument("--max-steps", type=positive, help="Control steps per episode (Spatial default: 280)")
-    parser.add_argument("--action-steps", type=positive, default=10, help="Steps to execute before replanning")
+    parser.add_argument("--max-steps", type=positive, help="Step limit (Spatial: 280; LocoManiLab: task table)")
+    parser.add_argument("--action-steps", type=positive, help="Replan interval (LIBERO: 10; LocoManiLab: 20)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--endpoint", default="tcp://127.0.0.1:28659", help="TCP address of an existing service")
     source.add_argument("--k3", help="Start a temporary service via SSH on [user@]board-IPv4")
@@ -130,23 +136,37 @@ def main():
     args = parser.parse_args()
     if args.k3 and not args.model:
         parser.error("--k3 requires --model")
+    if args.k3 and args.model not in BACKENDS[args.env]:
+        parser.error(f"Unsupported evaluation policy: {args.env} {args.model}")
     if not args.k3 and (args.model or args.port or args.seed is not None):
         parser.error("--model, --port and --seed only apply to --k3; an existing service owns those settings")
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
-    if args.suite != "spatial" and args.max_steps is None:
-        parser.error("specify --max-steps for this suite")
-
-    from envs.libero import Libero
     from policies.libvla.client import RemotePolicy
 
     ids = None if args.task_ids == "all" else [int(i) for i in args.task_ids.split(",")]
-    env = Libero(args.suite, ids, args.episodes, args.max_steps or 280)
+    if args.env == "locomanilab":
+        from envs.locomanilab import LocoManiLab
+
+        env = LocoManiLab(args.suite or "atomic/seen", ids, args.episodes, args.max_steps)
+        interval = 20
+    else:
+        from envs.libero import SUITES, Libero
+
+        suite = args.suite or "spatial"
+        if suite not in SUITES:
+            parser.error(f"Unknown LIBERO suite: {suite}")
+        if suite != "spatial" and args.max_steps is None:
+            parser.error("specify --max-steps for this suite")
+        env = Libero(suite, ids, args.episodes, args.max_steps or 280)
+        interval = 10
     seed = args.seed if args.seed is not None else 12345
     service = managed_server(args.k3, args.env, args.model, args.port or 28659, seed) if args.k3 else None
-    policy = RemotePolicy(args.endpoint, args.action_steps, args.timeout_ms, service=service)
+    policy = RemotePolicy(args.endpoint, args.action_steps or interval, args.timeout_ms, service=service)
     result = evaluate(env, policy, args.output, render=args.render, record=args.record)
     print(f'Success: {result["successes"]}/{result["completed"]} ({result["success_rate"]:.1%})')
+    if "genuine_successes" in result:
+        print(f'Genuine: {result["genuine_successes"]}/{result["completed"]} ({result["genuine_success_rate"]:.1%})')
     print(args.output / "summary.json")
 
 

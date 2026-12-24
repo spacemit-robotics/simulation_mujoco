@@ -12,6 +12,22 @@ import numpy as np
 import zmq
 
 
+G1_CONTROL = "locomanilab/g1/sonic_v1_1"
+G1_ACTIONS = {"motion_token": 64, "left_hand_joints": 7, "right_hand_joints": 7}
+
+
+def g1_actions(fields, horizon, steps):
+    if not isinstance(fields, dict) or fields.keys() != G1_ACTIONS.keys():
+        raise ValueError("Missing or unexpected G1 action fields")
+    chunk = {}
+    for name, width in G1_ACTIONS.items():
+        values = np.asarray(fields[name], dtype=np.float32)
+        if values.shape != (horizon * width,) or not np.isfinite(values).all():
+            raise ValueError(f"Invalid G1 action field: {name}")
+        chunk[name] = values.reshape(horizon, width)
+    return [{name: values[i] for name, values in chunk.items()} for i in range(steps)]
+
+
 class RemotePolicy:
     def __init__(self, endpoint, action_steps, timeout_ms, *, service=None):
         self.endpoint = endpoint
@@ -25,7 +41,7 @@ class RemotePolicy:
         self.requests = []
 
     def connect(self, control):
-        if control != "libero/panda/osc_pose":
+        if control not in ("libero/panda/osc_pose", G1_CONTROL):
             raise ValueError(f"Unsupported libvla controller: {control}")
         if self.service is not None:
             self.endpoint = self.resources.enter_context(self.service)
@@ -44,7 +60,11 @@ class RemotePolicy:
         if type(self.predictions) is not int or self.predictions < 0:
             raise ValueError("Invalid initial prediction sequence")
         backend = self.info["backend"]
-        self.horizon = {"pi0_libero": 50, "smolvla": 50, "molmoact2_libero": 10}[backend]
+        self.g1 = control == G1_CONTROL
+        horizons = {"gr00t_n17": 64} if self.g1 else {"pi0_libero": 50, "smolvla": 50, "molmoact2_libero": 10}
+        if backend not in horizons:
+            raise ValueError(f"Policy {backend} does not support {control}")
+        self.horizon = horizons[backend]
         if not 1 <= self.action_steps <= self.horizon:
             raise ValueError(f"{backend}: --action-steps must be in [1, {self.horizon}]")
         self.info.update(adapter="libvla", action_steps=self.action_steps, endpoint=self.endpoint)
@@ -73,36 +93,51 @@ class RemotePolicy:
         self.actions.clear()
         self.requests.clear()
 
+    def _inputs(self, obs):
+        if self.g1:
+            rgb = obs["cameras"]["ego_view"]
+            if rgb.dtype != np.uint8 or rgb.shape != (240, 320, 3):
+                raise ValueError("Bad G1 ego_view RGB8 frame")
+            return dict(cameras={"ego_view": rgb.tobytes()}, width=320, height=240,
+                        state={key: values.tolist() for key, values in obs["state"].items()})
+        cameras = {}
+        for source, key in zip(("agent", "wrist"), self.camera_keys):
+            rgb = obs["cameras"][source]
+            if rgb.dtype != np.uint8 or rgb.shape != (256, 256, 3):
+                raise ValueError(f"Bad {source} RGB8 frame")
+            # The LIBERO images are upside down relative to the policy training inputs.
+            cameras[key] = rgb[::-1, ::-1].tobytes()
+        state = np.asarray(obs["state"], dtype=np.float32)
+        if state.shape != (8,) or not np.isfinite(state).all():
+            raise ValueError("Expected eight finite state values")
+        return dict(cameras=cameras, width=256, height=256, state=state.tolist())
+
     def act(self, obs):
+        if self.g1 and obs.get("settling"):
+            return None
         if not self.actions:
-            cameras = {}
-            for source, key in zip(("agent", "wrist"), self.camera_keys):
-                rgb = obs["cameras"][source]
-                if rgb.dtype != np.uint8 or rgb.shape != (256, 256, 3):
-                    raise ValueError(f"Bad {source} RGB8 frame")
-                # The LIBERO images are upside down relative to the policy training inputs.
-                cameras[key] = rgb[::-1, ::-1].tobytes()
-            state = np.asarray(obs["state"], dtype=np.float32)
-            if state.shape != (8,) or not np.isfinite(state).all():
-                raise ValueError("Expected eight finite state values")
-            reply, rtt_ms = self._exchange(
-                "predict", instruction=obs["instruction"], state=state.tolist(), cameras=cameras, width=256, height=256,
-                predictions=self.predictions,
-            )
+            reply, rtt_ms = self._exchange("predict", instruction=obs["instruction"],
+                                           predictions=self.predictions, **self._inputs(obs))
             if reply.get("instance_id") != self.info["instance_id"]:
                 raise RuntimeError("Policy server instance changed or missing; restart the evaluation")
             count = reply.get("predictions")
             if type(count) is not int or count != self.predictions + 1:
                 raise RuntimeError("Unexpected prediction sequence; restart the evaluation")
             self.predictions = count
-            actions = np.asarray(reply["action"], dtype=np.float32)
-            if reply["steps"] != self.horizon or actions.shape != (self.horizon * 7,) or not np.isfinite(actions).all():
-                raise ValueError("Invalid action chunk")
+            if reply["steps"] != self.horizon:
+                raise ValueError("Invalid action horizon")
+            if self.g1:
+                actions = g1_actions(reply["action"], self.horizon, self.action_steps)
+            else:
+                values = np.asarray(reply["action"], dtype=np.float32)
+                if values.shape != (self.horizon * 7,) or not np.isfinite(values).all():
+                    raise ValueError("Invalid action chunk")
+                actions = values.reshape(self.horizon, 7)[:self.action_steps]
             ms = reply["predict_ms"]
             if not math.isfinite(ms) or ms < 0:
                 raise ValueError("Invalid prediction time")
             self.requests.append({"id": self.request_id, "predict_ms": ms, "rtt_ms": rtt_ms})
-            self.actions.extend(actions.reshape(self.horizon, 7)[:self.action_steps])
+            self.actions.extend(actions)
         return self.actions.popleft()
 
     def close(self):

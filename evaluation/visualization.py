@@ -89,7 +89,7 @@ class Viewer:
     def begin(self, case, report):
         self.completed = report["completed"]
         self.successes = report["successes"]
-        self.max_steps = report["environment"]["max_steps"]
+        self.max_steps = case.get("max_steps") or report["environment"]["max_steps"]
         self.base = Image.new("RGB", SIZE, "#101619")
         draw = ImageDraw.Draw(self.base)
         suite = report["environment"]["suite"].replace("_", " ").upper()
@@ -117,9 +117,11 @@ class Viewer:
     def frame(self, views, step, request=None, outcome=None):
         image = self.base.copy()
         draw = ImageDraw.Draw(image)
-        for x, (label, rgb) in zip((24, 488), views.items(), strict=True):
+        width = 912 if len(views) == 1 else 448
+        for i, (label, rgb) in enumerate(views.items()):
+            view = ImageOps.contain(Image.fromarray(rgb), (width, 448), Image.Resampling.BILINEAR)
+            x = 24 + i * (width + 16) + (width - view.width) // 2
             draw.text((x, 89), label, MUTED, font=self.small)
-            view = ImageOps.contain(Image.fromarray(rgb), (448, 448), Image.Resampling.BILINEAR)
             image.paste(view, (x, 116))
 
         color = STATUS.get(outcome, ACCENT)

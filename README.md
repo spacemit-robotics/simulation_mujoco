@@ -6,7 +6,7 @@
 
 机器人基础信息（name/num_dof/xml_path）和机器人固有属性（`default_joint_pos` / `kp` / `kd`）由调用方传入；仿真参数从调用方提供的 YAML `simulation.mujoco` 节点读取。
 
-[机器人策略闭环评测](evaluation/README.md) 用于统计 LIBERO 仿真任务的成功率。K3 先用 SDK 编译 `components/model_zoo/vla`，再在本组件执行 `mm -DMUJOCO_BUILD_EVALUATION=ON`。PC 通过 `./evaluation/evaluate_policy.sh` 运行无头仿真、实时预览或录像。无需启动机型应用；普通 C++ 仿真默认不依赖模型库或评测服务。
+[机器人策略闭环评测](evaluation/README.md) 用于统计 LIBERO（Panda）和 LocoManiLab（G1 + SONIC）仿真任务的成功率。K3 先用 SDK 编译 `components/model_zoo/vla`，再在本组件执行 `mm -DMUJOCO_BUILD_EVALUATION=ON`。PC 通过 `./evaluation/evaluate_policy.sh` 运行无头仿真、实时预览或录像。无需启动机型应用；普通 C++ 仿真默认不依赖模型库或评测服务。
 
 ## 功能特性
 

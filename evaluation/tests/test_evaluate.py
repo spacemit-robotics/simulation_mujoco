@@ -22,12 +22,24 @@ import zmq
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from envs.libero import Libero, make_cases, observation  # noqa: E402
+from envs.locomanilab import LocoManiLab, make_cases as g1_cases  # noqa: E402
 from evaluate import evaluate, main, timings  # noqa: E402
 from policies.libvla.client import RemotePolicy  # noqa: E402
 from policies.libvla.launch import managed_server, server_command  # noqa: E402
 
 
 class LaunchTest(unittest.TestCase):
+    def test_locomanilab_interpreter_is_selected_only_for_g1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = shutil.copy(Path(__file__).resolve().parents[1] / "evaluate_policy.sh", root)
+            (root / "local.conf").write_text("python=/bin/false\nlocomanilab_python=/bin/echo\n")
+            for args in (["--env", "locomanilab"], ["--env=locomanilab"]):
+                output = subprocess.check_output([runner, *args], text=True)
+                self.assertIn("evaluate.py", output)
+                self.assertNotIn("--suite spatial", output)
+            self.assertEqual(subprocess.run([runner]).returncode, 1)
+
     def test_pc_uses_configured_endpoint_unless_overridden(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -63,12 +75,18 @@ class LaunchTest(unittest.TestCase):
             (home / "engine/lib").mkdir(parents=True)
             config.write_text(f"bind=192.0.2.2\nport=8000\nworkers=4\nmodel_root={home}/my models\n"
                               f"allow_ip=192.0.2.10\nengine_prefix={home}/engine\n")
-            for model, backend in (("smolvla", "smolvla"), ("pi0", "pi0_libero"), ("molmoact2", "molmoact2_libero")):
-                folder = home / "my models" / f"{model}_libero"
+            for environment, model, backend, directory in (
+                ("libero", "smolvla", "smolvla", "smolvla_libero"),
+                ("libero", "pi0", "pi0_libero", "pi0_libero"),
+                ("libero", "molmoact2", "molmoact2_libero", "molmoact2_libero"),
+                ("locomanilab", "gr00t-n1.7", "gr00t_n17", "gr00t_n17"),
+            ):
+                folder = home / "my models" / directory
                 folder.mkdir(parents=True)
                 for name in ("model.gguf", "mmproj.gguf"):
                     (folder / name).write_bytes(b"fixture")
-                lines = subprocess.check_output([launcher, "libero", model], env=env, cwd=home, text=True).splitlines()
+                cmd = [launcher, environment, model]
+                lines = subprocess.check_output(cmd, env=env, cwd=home, text=True).splitlines()
                 self.assertTrue(lines[0].startswith(f"1 4 {root}/lib:{home}/engine/lib"))
                 self.assertEqual(lines[1:], ["--backend", backend, "--model-dir", str(folder), "--bind", "192.0.2.2",
                                              "--port", "8000", "--allow-ip", "192.0.2.10"])
@@ -84,7 +102,7 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(bare.returncode, 2)
         self.assertIn("libero smolvla", bare.stderr)
         for environment, model in (("robocasa", "smolvla"), ("libero", "gr00t"), ("libero", "gr00t-n1.5"),
-                                   ("libero", "gr00t-n1.7"), ("locomanilab", "gr00t-n1.7")):
+                                   ("libero", "gr00t-n1.7"), ("locomanilab", "gr00t-n1.5"), ("locomanilab", "pi0")):
             with self.subTest(environment=environment, model=model):
                 result = subprocess.run([script, environment, model], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)
@@ -195,6 +213,30 @@ class EvaluationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evaluate(self.env, self.policy, self.output)
         self.policy.connect.assert_not_called()
+
+    def test_genuine_score_excludes_early_success(self):
+        for case in self.env.cases:
+            case["genuine_min_steps"] = 2
+        self.env.step.side_effect = [(1, "success"), (1, None), (2, "success"), (1, None), (2, None)]
+        report = evaluate(self.env, self.policy, self.output)
+        self.assertEqual(report["successes"], 2)
+        self.assertEqual(report["genuine_success_rate"], 1 / 3)
+        self.assertEqual(report["tasks"]["0"]["genuine_success_rate"], 0.5)
+        rows = (self.output / "episodes.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["genuine"] for line in rows], [False, True, False])
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow is optional")
+    def test_g1_preview_uses_one_view_and_task_budget(self):
+        self.prepare_views()
+        self.env.info["max_steps"] = None
+        for case in self.env.cases:
+            case["max_steps"] = 2
+        self.env.views.return_value = {"G1 head": np.full((240, 320, 3), 255, dtype=np.uint8)}
+        with patch("visualization.Window") as window:
+            window.return_value.closed = False
+            evaluate(self.env, self.policy, self.output, render=True)
+            frame = window.return_value.show.call_args.args[0]
+            self.assertEqual(frame.getpixel((480, 300)), (255, 255, 255))
 
     def test_incomplete_run_is_not_a_score(self):
         self.policy.act.side_effect = [0, TimeoutError("offline")]
@@ -384,6 +426,55 @@ class LiberoTest(unittest.TestCase):
         env.env.step.assert_called_once()
 
 
+class LocoManiLabTest(unittest.TestCase):
+    def test_reset_refreshes_cached_camera_after_jitter_without_a_step(self):
+        env = LocoManiLab.__new__(LocoManiLab)
+        env.current = object()
+        env.tasks = [env.current]
+        env.sim, env.args = Mock(), Mock()
+        env.env = env.base = Mock()
+        env.env.robots = [Mock()]
+        env.sim._initial_state_digest.return_value = {"sha256": "after"}
+        case = {"task": 0, "initial_state": 2, "max_steps": 469}
+        with patch.object(env, "_observation", side_effect=lambda raw: raw):
+            frame = env.reset(case)
+        env.sim._apply_reset_jitter.assert_called_once_with(env.env, env.base, env.args, env.env.reset.return_value,
+                                                          episode=2)
+        env.base._get_observations.assert_called_once_with(force_update=True)
+        self.assertIs(frame, env.base._get_observations.return_value)
+        env.env.step.assert_not_called()
+        self.assertEqual(case["state_sha256"], "after")
+
+    def test_plan_follows_task_order_seeds_and_step_limits(self):
+        task = SimpleNamespace(robot="G1FloatingBody", backend="sonic", sonic_ckpt="v1_1", action_horizon=64,
+                               name="fridge", prompt="open", scene_id=13, scene_seed=0, jitter_seed=5,
+                               reset_jitter=0.05, reset_object_jitter=0.02, max_steps=469, genuine_min_steps=66)
+        cases = g1_cases([task], [0], 2, None)
+        self.assertEqual([case["jitter_seed"] for case in cases], [5, 6])
+        self.assertEqual(cases[0]["max_steps"], 469)
+        self.assertEqual(g1_cases([task], [0], 1, 10)[0]["max_steps"], 10)
+        for ids in ([], [0, 0], [-1], [1]):
+            with self.assertRaises(ValueError):
+                g1_cases([task], ids, 1, None)
+        task.action_horizon = 32
+        with self.assertRaises(ValueError):
+            g1_cases([task], [0], 1, None)
+
+    def test_settling_never_scores_or_commands_the_controller(self):
+        env = LocoManiLab.__new__(LocoManiLab)
+        env.controller, env.env, env.base = Mock(), Mock(), Mock()
+        env.zero = np.zeros(5)
+        env.env.step.return_value = ({}, 0, False, {})
+        env.base._check_success.return_value = True
+        with patch.object(env, "_observation", return_value={}):
+            self.assertIsNone(env.step(None)[1])
+            env.controller.set_vla_action.assert_not_called()
+            env.base._check_success.assert_not_called()
+            action = {"motion_token": np.zeros(64)}
+            self.assertEqual(env.step(action)[1], "success")
+            env.controller.set_vla_action.assert_called_once_with(action)
+
+
 class ClientTest(unittest.TestCase):
     def setUp(self):
         image = np.zeros((256, 256, 3), dtype=np.uint8)
@@ -394,7 +485,7 @@ class ClientTest(unittest.TestCase):
             "robot0_gripper_qpos": [0.1, -0.1],
         }, "pick")
 
-    def connect(self, backend, steps):
+    def connect(self, backend, steps, control=Libero.control):
         policy = RemotePolicy("tcp://127.0.0.1:1234", steps, 100)
         self.addCleanup(policy.close)
         with patch("policies.libvla.client.zmq.Context") as context:
@@ -402,8 +493,42 @@ class ClientTest(unittest.TestCase):
             self.socket.recv.return_value = msgpack.packb(
                 dict(id=1, type="hello", policy=dict(backend=backend, instance_id="a", predictions=7))
             )
-            policy.connect(Libero.control)
+            policy.connect(control)
         return policy
+
+    def test_g1_named_actions_and_head_camera(self):
+        with self.assertRaises(ValueError):
+            self.connect("pi0_libero", 20, LocoManiLab.control)
+        with self.assertRaises(ValueError):
+            self.connect("gr00t_n17", 20)
+        policy = self.connect("gr00t_n17", 20, LocoManiLab.control)
+        self.assertIsNone(policy.act({"settling": True}))
+        self.assertEqual(self.socket.send.call_count, 1)
+        rgb = np.zeros((240, 320, 3), dtype=np.uint8)
+        rgb[0, 0] = [20, 30, 40]
+        obs = {"cameras": {"ego_view": rgb}, "state": {"waist": np.zeros(3)}, "instruction": "open"}
+        action = dict(motion_token=list(range(64 * 64)), left_hand_joints=[1] * 448, right_hand_joints=[2] * 448)
+        reply = dict(type="predict", id=2, instance_id="a", predictions=8, steps=64, action=action, predict_ms=1)
+        self.socket.recv.return_value = msgpack.packb(reply)
+        for step in range(20):
+            result = policy.act(obs)
+            self.assertEqual(result["motion_token"][0], step * 64)
+            self.assertEqual(result["right_hand_joints"].shape, (7,))
+        self.assertEqual(len(policy.requests), 1)
+        request = msgpack.unpackb(self.socket.send.call_args.args[0])
+        self.assertEqual(request["cameras"], {"ego_view": rgb.tobytes()})
+        self.assertEqual(request["state"]["waist"], [0, 0, 0])
+        action["motion_token"] = [0] * 63
+        self.socket.recv.return_value = msgpack.packb(dict(reply, id=3, predictions=9))
+        with self.assertRaisesRegex(ValueError, "motion_token"):
+            policy.act(obs)
+        self.assertFalse(policy.actions)
+        action["motion_token"] = [0] * (64 * 64)
+        self.socket.recv.return_value = msgpack.packb(dict(reply, id=4, predictions=10))
+        policy.act(obs)
+        self.assertEqual(len(policy.actions), 19)
+        policy.reset({})
+        self.assertFalse(policy.actions)
 
     def test_replanning_and_reset(self):
         for backend, interval in (("pi0_libero", 25), ("smolvla", 10)):

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * @file server.cpp
- * @brief Serve a resident LIBERO policy over a ZeroMQ TCP socket.
+ * @brief Serve a resident robot policy over a ZeroMQ TCP socket.
  */
 #include <arpa/inet.h>
 #include <msgpack.hpp>
@@ -73,10 +73,11 @@ uint64_t file_size(const std::string& path) {
     return static_cast<uint64_t>(file.tellg());
 }
 
+template <typename Action>
 struct Prediction {
     uint64_t id;
     size_t steps;
-    std::vector<float> action;
+    Action action;
     double predict_ms;
     std::string instance_id;
     uint64_t predictions;
@@ -94,29 +95,49 @@ uint32_t number(const std::string& text) {
     return value;
 }
 
-vla::Observation decode(const Request& req, bool smol) {
-    if (req.at("width").as<int>() != 256 || req.at("height").as<int>() != 256) {
-        throw std::invalid_argument("Expected 256x256 images");
+bool valid(const std::vector<float>& values, size_t size) {
+    return values.size() == size &&
+        std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); });
+}
+
+vla::Observation decode(const Request& req, const std::string& backend) {
+    const bool g1 = backend == "gr00t_n17";
+    const int width = g1 ? 320 : 256;
+    const int height = g1 ? 240 : 256;
+    if (req.at("width").as<int>() != width || req.at("height").as<int>() != height) {
+        throw std::invalid_argument("Unexpected camera dimensions");
     }
     vla::Observation obs;
     obs.instruction = req.at("instruction").as<std::string>();
-    const auto state = req.at("state").as<std::vector<float>>();
-    if (obs.instruction.empty() || state.size() != 8 ||
-        !std::all_of(state.begin(), state.end(), [](float x) { return std::isfinite(x); })) {
-        throw std::invalid_argument("Expected an instruction and eight finite state values");
+    if (obs.instruction.empty()) throw std::invalid_argument("Missing instruction");
+    if (g1) {
+        static const std::map<std::string, size_t> widths = {
+            {"left_leg", 6}, {"right_leg", 6}, {"waist", 3}, {"left_arm", 7}, {"right_arm", 7},
+            {"left_hand", 7}, {"right_hand", 7}, {"projected_gravity", 3}};
+        obs.state = req.at("state").as<decltype(obs.state)>();
+        if (obs.state.size() != widths.size()) throw std::invalid_argument("Expected eight G1 state fields");
+        for (const auto& [key, count] : widths) {
+            if (!valid(obs.state.at(key), count)) throw std::invalid_argument("Invalid G1 state: " + key);
+        }
+    } else {
+        obs.state["state"] = req.at("state").as<std::vector<float>>();
+        if (!valid(obs.state.at("state"), 8)) throw std::invalid_argument("Expected eight finite state values");
     }
-    obs.state["state"] = state;
     const auto images = req.at("cameras").as<Request>();
-    if (images.size() != 2) {
-        throw std::invalid_argument("Expected two cameras");
-    }
-    for (const auto* key : {smol ? "camera1" : "agent", smol ? "camera2" : "wrist"}) {
+    if (images.size() != (g1 ? 1u : 2u)) throw std::invalid_argument("Unexpected camera count");
+    auto camera = [&](const char* key) {
         const auto& image = images.at(key);
-        if (image.type != msgpack::type::BIN || image.via.bin.size != 256 * 256 * 3) {
+        if (image.type != msgpack::type::BIN || image.via.bin.size != static_cast<size_t>(width * height * 3)) {
             throw std::invalid_argument("Expected packed RGB8 frames");
         }
         // The caller keeps the unpacked message alive until Predict returns.
-        obs.cameras[key] = {reinterpret_cast<const uint8_t*>(image.via.bin.ptr), image.via.bin.size, 256, 256};
+        obs.cameras[key] = {reinterpret_cast<const uint8_t*>(image.via.bin.ptr), image.via.bin.size, width, height};
+    };
+    if (g1) {
+        camera("ego_view");
+    } else {
+        camera(backend == "smolvla" ? "camera1" : "agent");
+        camera(backend == "smolvla" ? "camera2" : "wrist");
     }
     return obs;
 }
@@ -132,7 +153,7 @@ msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, Poli
     uint64_t id = 0;
     msgpack::sbuffer reply;
     try {
-        const msgpack::unpack_limit limits(8, 8, 4096, 256 * 256 * 3, 0, 3);
+        const msgpack::unpack_limit limits(8, 8, 4096, 320 * 240 * 3, 0, 3);
         size_t offset = 0;
         const auto message = msgpack::unpack(static_cast<const char*>(packet.data()), packet.size(), offset,
                                             nullptr, nullptr, limits);
@@ -149,18 +170,29 @@ msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, Poli
             if (req.at("predictions").as<uint64_t>() != info.predictions) {
                 throw std::runtime_error("Unexpected prediction sequence; another client used this policy");
             }
-            const auto obs = decode(req, info.backend == "smolvla");
+            const auto obs = decode(req, info.backend);
             // Even a failed Predict may consume the shared random stream.
             ++info.predictions;
             const auto start = Clock::now();
             auto chunk = policy.Predict(obs);
             const double ms = elapsed_ms(start);
-            auto& action = chunk.fields.at("action");
-            if (chunk.steps != (info.backend == "molmoact2_libero" ? 10u : 50u) || action.size() != chunk.steps * 7 ||
-                !std::all_of(action.begin(), action.end(), [](float x) { return std::isfinite(x); })) {
-                throw std::runtime_error("Invalid LIBERO action chunk");
+            if (info.backend == "gr00t_n17") {
+                if (chunk.steps != 64 || chunk.fields.size() != 3 ||
+                    !valid(chunk.fields.at("motion_token"), 64 * 64) ||
+                    !valid(chunk.fields.at("left_hand_joints"), 64 * 7) ||
+                    !valid(chunk.fields.at("right_hand_joints"), 64 * 7)) {
+                    throw std::runtime_error("Invalid G1 action chunk");
+                }
+                msgpack::pack(reply, Prediction<decltype(chunk.fields)>{
+                    id, chunk.steps, std::move(chunk.fields), ms, info.instance_id, info.predictions});
+            } else {
+                auto& action = chunk.fields.at("action");
+                if (chunk.steps != (info.backend == "molmoact2_libero" ? 10u : 50u) || !valid(action, chunk.steps * 7)) {
+                    throw std::runtime_error("Invalid LIBERO action chunk");
+                }
+                msgpack::pack(reply, Prediction<std::vector<float>>{
+                    id, chunk.steps, std::move(action), ms, info.instance_id, info.predictions});
             }
-            msgpack::pack(reply, Prediction{id, chunk.steps, std::move(action), ms, info.instance_id, info.predictions});
         } else {
             throw std::invalid_argument("Unknown request type");
         }
@@ -203,9 +235,10 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("Unknown option: " + key);
             }
         }
-        if ((info.backend != "pi0_libero" && info.backend != "smolvla" && info.backend != "molmoact2_libero") ||
+        if ((info.backend != "pi0_libero" && info.backend != "smolvla" &&
+                info.backend != "molmoact2_libero" && info.backend != "gr00t_n17") ||
             info.model.empty() || !port || port > 65535) {
-            throw std::invalid_argument("Usage: policy_server --backend pi0_libero|smolvla|molmoact2_libero "
+            throw std::invalid_argument("Usage: policy_server --backend pi0_libero|smolvla|molmoact2_libero|gr00t_n17 "
                                         "--model-dir DIR [--seed N] [--bind IPv4] [--port N] "
                                         "[--allow-ip IPv4] [--exit-on-eof]");
         }
