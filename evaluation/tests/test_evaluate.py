@@ -29,6 +29,39 @@ from policies.libvla.launch import managed_server, server_command  # noqa: E402
 
 
 class LaunchTest(unittest.TestCase):
+    def test_sdk_environments_are_selected_without_activation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "SDK 1"
+            evaluation = root / "components/simulation/mujoco/evaluation"
+            evaluation.mkdir(parents=True)
+            runner = shutil.copy(Path(__file__).resolve().parents[1] / "evaluate_policy.sh", evaluation)
+            envs = root / "output/envs"
+            for name in ("libero", "locomanilab"):
+                python = envs / f"mujoco-{name}/bin/python"
+                python.parent.mkdir(parents=True)
+                python.write_text('#!/bin/sh\necho "$0|$PYTHONPATH|$LIBERO_CONFIG_PATH"\n')
+                python.chmod(0o755)
+            source = root / "LocoManiLab"
+            for directory in ("src/locomanilab", "external/g1_backend/g1_bridge",
+                              "external/humanoid_benchmark/robosuite_src/robosuite"):
+                (source / directory).mkdir(parents=True)
+            (evaluation / "local.conf").write_text(f"locomanilab_root={source}\n")
+            env = dict(os.environ, PYTHONPATH="/old/site-packages", LIBERO_CONFIG_PATH="/old/libero")
+            libero = subprocess.check_output([runner], text=True, env=env).strip()
+            self.assertEqual(libero, f"{envs}/mujoco-libero/bin/python||{envs}/mujoco-libero/libero")
+            g1 = subprocess.check_output([runner, "--env=locomanilab"], text=True, env=env)
+            self.assertTrue(g1.startswith(f"{envs}/mujoco-locomanilab/bin/python|{source}/src:"))
+            self.assertNotIn("/old/site-packages", g1)
+
+    def test_missing_g1_environment_never_falls_back_to_libero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = shutil.copy(Path(__file__).resolve().parents[1] / "evaluate_policy.sh", root)
+            (root / "local.conf").write_text("python=/bin/echo\n")
+            result = subprocess.run([runner, "--env", "locomanilab"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("setup_env.sh locomanilab", result.stderr)
+
     def test_locomanilab_interpreter_is_selected_only_for_g1(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

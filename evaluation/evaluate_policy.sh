@@ -4,10 +4,9 @@
 
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-python=python3
-if [[ -x "$here/../.venv/bin/python" ]]; then
-    python="$here/../.venv/bin/python"
-fi
+component=${here%/evaluation}
+envs=${component%/components/simulation/mujoco}/output/envs
+python=
 endpoint=
 board=
 alias_ip=
@@ -53,11 +52,42 @@ for arg in "$@"; do
     esac
 done
 
-# Keep the two environments' incompatible robosuite packages in separate interpreters.
+# Never use LIBERO's interpreter for G1: the two robosuite packages are incompatible.
+case "$environment" in
+    libero)
+        if [[ -z "$python" && ! -d "$envs/mujoco-libero" && -x "$component/.venv/bin/python" ]]; then
+            python="$component/.venv/bin/python"
+        fi
+        ;;
+    locomanilab) python=$locomanilab_python ;;
+    *) echo "Unknown environment: $environment (expected libero or locomanilab)" >&2; exit 2 ;;
+esac
+
+if [[ -z "$python" ]]; then
+    dir="$envs/mujoco-$environment"
+    python="$dir/bin/python"
+    if [[ ! -x "$python" ]]; then
+        echo "Missing $environment environment. Run: $here/setup_env.sh $environment" >&2
+        exit 2
+    fi
+    unset PYTHONHOME PYTHONPATH
+    export PYTHONNOUSERSITE=1
+    if [[ $environment == libero ]]; then
+        export LIBERO_CONFIG_PATH="$dir/libero"
+    elif [[ -z "$locomanilab_root" ]]; then
+        echo "Set locomanilab_root in $here/local.conf to the LocoManiLab checkout." >&2
+        exit 2
+    fi
+fi
+
 if [[ $environment == locomanilab ]]; then
-    python=${locomanilab_python:-$python}
     if [[ -n "$locomanilab_root" ]]; then
         external="$locomanilab_root/external"
+        if [[ ! -d "$locomanilab_root/src/locomanilab" || ! -d "$external/g1_backend/g1_bridge" ||
+              ! -d "$external/humanoid_benchmark/robosuite_src/robosuite" ]]; then
+            echo "Check locomanilab_root and initialize the LocoManiLab sim submodules." >&2
+            exit 2
+        fi
         export PYTHONPATH="$locomanilab_root/src:$external/g1_backend:$external/humanoid_benchmark:$external/humanoid_benchmark/robosuite_src${PYTHONPATH:+:$PYTHONPATH}"
     fi
     export OPENBLAS_NUM_THREADS=1

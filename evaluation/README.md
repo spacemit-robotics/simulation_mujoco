@@ -136,46 +136,48 @@ workers=8
 
 ### 1. 按需准备仿真环境
 
-LIBERO 和 LocoManiLab 使用不同的 robosuite，分别使用独立的 Python 环境。只安装需要评测的那一套即可。
+在 Linux PC 上只安装要跑的环境。下列每组命令都从 **SDK 根目录**开始。安装脚本使用 Python 自带的 venv 和 pip，安装 CPU 版 PyTorch，不依赖 Conda 或 uv。已有环境会复用，无需手动激活。
+
+| 评测 | 需要的解释器（含 venv） | SDK 内的安装位置 |
+| --- | --- | --- |
+| LIBERO | `python3.11` | `output/envs/mujoco-libero/` |
+| LocoManiLab | `python3.10` | `output/envs/mujoco-locomanilab/` |
+
+两套仿真使用不同的 MuJoCo 和 robosuite，不能混装。PC 需要 Git、EGL 和 OpenGL 运行库；预览另需 Tkinter，录像另需 FFmpeg。无需安装 llama 或编译 C++。场景与权重单独下载，已有资源可跳过。
 
 #### LIBERO
 
-Linux PC 需要 Git、Python 3.11（含 venv）、可用的 EGL 和 OpenGL 运行库。预览需要 Tkinter 和图形桌面，录像需安装 FFmpeg。PC 无需安装 llama 或编译 C++。以下示例使用 CPU 版 PyTorch：
-
 ```bash
-cd components/simulation/mujoco
-python3.11 -m venv .venv
-.venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.0 torchvision==0.27.0
-.venv/bin/python -m pip install -r evaluation/envs/libero.txt
-.venv/bin/hf download lerobot/libero-assets --repo-type dataset --local-dir "$HOME/.cache/libero/assets"
+./components/simulation/mujoco/evaluation/setup_env.sh libero
+./output/envs/mujoco-libero/bin/hf download lerobot/libero-assets --repo-type dataset --local-dir "$HOME/.cache/libero/assets"
 ```
 
-`hf-libero` 提供任务定义和初态，最后一条命令准备场景资产，不需要训练数据集。首次导入 LIBERO 若询问是否自定义数据目录，输入 `n` 使用默认路径。
+`hf-libero` 提供任务定义和初态，不需要训练数据集。安装脚本在环境内初始化任务路径，不读取或改写已有的 `~/.libero/config.yaml`。
 
 #### LocoManiLab
 
-采用 [LocoManiLab 的仿真环境](https://github.com/Gamma-Robot/LocoManiLab/blob/306d62dc9a271f717d56a41be52fd777b244cb6d/docs/simulation.md)，使用该版本的任务表、控制器和重置逻辑。先在 PC 的独立目录准备源码：
+使用 [LocoManiLab](https://github.com/Gamma-Robot/LocoManiLab/blob/306d62dc9a271f717d56a41be52fd777b244cb6d/docs/simulation.md) 的任务表、控制器和重置逻辑。先装仿真依赖，再单独准备指定版本的源码和子模块。示例将源码放在 `$HOME/LocoManiLab`：
 
 ```bash
-git clone https://github.com/Gamma-Robot/LocoManiLab.git
-cd LocoManiLab
+./components/simulation/mujoco/evaluation/setup_env.sh locomanilab
+sim_python="$PWD/output/envs/mujoco-locomanilab/bin/python"
+git clone https://github.com/Gamma-Robot/LocoManiLab.git "$HOME/LocoManiLab"
+cd "$HOME/LocoManiLab"
 git switch --detach 306d62dc9a271f717d56a41be52fd777b244cb6d
-python3 scripts/setup/profiles.py sim --apply
+"$sim_python" scripts/setup/profiles.py sim --apply
 ```
 
-按上面的仿真环境说明安装 `tele_benchmark`，包括仓内的 robosuite、humanoid_benchmark、g1_backend 及其运行依赖。用该解释器准备 CPU 版 ONNX Runtime、通信和预览依赖及 SONIC 权重：
+接着在同一终端、LocoManiLab 源码目录下载 SONIC 权重和开冰箱场景。要准备全部 50 题，将 `--task IThorKitchenOpenFridge_scene13` 改为 `--task-set atomic/seen`。不需要训练数据集或 Python 版 GR00T。
 
 ```bash
-conda run -n tele_benchmark python -m pip install onnxruntime==1.23.2 pyzmq msgpack 'Pillow>=10.1'
-conda run -n tele_benchmark python external/humanoid_benchmark/robocasa/scripts/download_g1_checkpoints.py --family sonic_v1_1 --dest external/g1_backend/checkpoints
-conda run -n tele_benchmark python -c 'import sys; print(sys.executable)'
+"$sim_python" external/humanoid_benchmark/robocasa/scripts/download_g1_checkpoints.py --family sonic_v1_1 --dest external/g1_backend/checkpoints
+PYTHONPATH="$PWD/src" "$sim_python" scripts/hf/download.py assets --task IThorKitchenOpenFridge_scene13 --assets-dir external/humanoid_benchmark/robocasa/models/assets
+pwd
 ```
 
-按[上游资源说明](https://github.com/Gamma-Robot/LocoManiLab/blob/306d62dc9a271f717d56a41be52fd777b244cb6d/docs/hf_resources.md)在下载工具环境安装依赖，再从 LocoManiLab 根目录拉取场景。只体验开冰箱可将 `--task-set atomic/seen` 换成 `--task IThorKitchenOpenFridge_scene13`。不需要训练数据集或 Python 版 GR00T 模型。
+把 `pwd` 输出填入下一步的 `locomanilab_root`。启动器只在 G1 评测进程中加载该目录里的定制 robosuite、humanoid_benchmark 和 g1_backend，无需再安装到系统 Python。
 
-```bash
-python scripts/hf/download.py assets --task-set atomic/seen --assets-dir external/humanoid_benchmark/robocasa/models/assets
-```
+**依赖检查**：按上游仿真方案固定 `any4hdmi` 和 `mjhub` 的版本，只安装闭环评测所需的依赖。`pip check` 会报告 `any4hdmi` 的分析和可视化依赖缺失（matplotlib、pandas、scikit-learn、viser、mjviser）。其中 mjviser 要求 MuJoCo ≥ 3.6，与该仿真固定的 3.3.1 冲突，不要为此升级 MuJoCo。评测的实时预览和录像不使用这些工具。
 
 ### 2. 指定板卡
 
@@ -183,12 +185,11 @@ python scripts/hf/download.py assets --task-set atomic/seen --assets-dir externa
 
 ```ini
 endpoint=tcp://192.0.2.2:28659
-# 仅 LocoManiLab 需要。分别填入上面输出的解释器路径和源码根目录。
-locomanilab_python=/绝对路径/tele_benchmark/bin/python
+# 仅 LocoManiLab 需要。
 locomanilab_root=/绝对路径/LocoManiLab
 ```
 
-默认使用仓库下的 `.venv/bin/python`，没有该环境时使用 `python3`。已有环境可在配置里加 `python=/绝对路径/bin/python`。两端配置均为 `key=value`，不加引号，不执行 Shell 表达式。
+启动器默认选 LIBERO，传入 `--env locomanilab` 则使用 G1 环境。已有自定义环境可分别用 `python=`（LIBERO）、`locomanilab_python=`（G1）指定解释器，优先于脚本安装的环境。**从旧版迁移时，删除这两项即可恢复自动选择。** 未安装新版 LIBERO 时仍可使用组件下的 `.venv/bin/python`。配置只接受 `key=value`，路径用绝对路径，不加引号或 Shell 变量。
 
 回到 SDK 根目录按[日常使用](#日常使用)启动两端。PC 主动建立 TCP 连接，K3 在同一连接上回复，无需反向访问 PC、建立隧道或配置 SSH。
 
@@ -261,7 +262,7 @@ cmake -S evaluation/policies/libvla -B build/policy -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/policy --target install -j2
 ```
 
-K3 的配置和启动命令将 `./output/staging` 或 `output/staging` 换为 `$HOME/.local`。PC 直接在 `simulation_mujoco` 根目录按 [PC 准备](#pc-准备) 安装 Python 依赖，运行 `./evaluation/evaluate_policy.sh --render`。
+K3 的配置和启动命令将 `./output/staging` 或 `output/staging` 换为 `$HOME/.local`。PC 在 `simulation_mujoco` 根目录按 [PC 准备](#pc-准备) 安装依赖：把 `./components/simulation/mujoco/evaluation/` 换成 `./evaluation/`，环境位于当前仓库的 `output/envs/`。
 
 已有 `libvla.so`、`vla_service.h` 和权重时，可省略第二个仓库和下载步骤，在新的构建目录将 `-DVLA_SOURCE_DIR=...` 换成 `-DCMAKE_PREFIX_PATH=/已有安装前缀`。该参数只用于构建时查找库。如果 `libvla.so` 不在系统搜索路径或服务安装目录的 `lib/` 下，启动时还需指定它所在的目录：
 
@@ -274,8 +275,8 @@ LD_LIBRARY_PATH="/已有安装前缀/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 
 [LIBERO](envs/libero.py) 和 [LocoManiLab](envs/locomanilab.py) 分别定义任务、初态、控制方式和成功条件。[策略适配器](policies/libvla/client.py)通过控制方式检查配对，管理历史、动作队列和通信。[评测循环](evaluate.py)每步只调用一次 `policy.act(obs)`，不要求策略使用语言、远端服务或批量输出。按环境或推理接口增加实现，在命令行入口接入；不要把具体模型分支放入回合循环。
 
-无板基础测试仅需 NumPy、pyzmq 和 msgpack。可视化测试使用 Pillow，录像集成测试另用 FFmpeg 和 ffprobe 解码计帧。缺少可选工具时对应测试会跳过。
+无板基础测试仅需 NumPy、pyzmq 和 msgpack。可视化测试使用 Pillow，录像集成测试另用 FFmpeg 和 ffprobe 解码计帧。缺少可选工具时对应测试会跳过。在 SDK 根目录执行，只有 G1 环境时将 `mujoco-libero` 换成 `mujoco-locomanilab`：
 
 ```bash
-python -m unittest discover -s evaluation/tests -v
+./output/envs/mujoco-libero/bin/python -m unittest discover -s components/simulation/mujoco/evaluation/tests -v
 ```
