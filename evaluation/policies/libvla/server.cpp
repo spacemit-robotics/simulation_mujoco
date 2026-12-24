@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -57,11 +58,11 @@ double elapsed_ms(Clock::time_point start) {
 }
 
 struct PolicyInfo {
-    std::string backend, model;
+    std::string backend, model, instance_id;
     uint32_t seed = 12345;
     uint64_t model_bytes = 0, mmproj_bytes = 0, predictions = 0;
     double load_ms = 0;
-    MSGPACK_DEFINE_MAP(backend, model, seed, model_bytes, mmproj_bytes, predictions, load_ms);
+    MSGPACK_DEFINE_MAP(backend, model, instance_id, seed, model_bytes, mmproj_bytes, predictions, load_ms);
 };
 
 uint64_t file_size(const std::string& path) {
@@ -77,8 +78,9 @@ struct Prediction {
     size_t steps;
     std::vector<float> action;
     double predict_ms;
+    std::string instance_id;
     std::string type = "predict";
-    MSGPACK_DEFINE_MAP(id, type, steps, action, predict_ms);
+    MSGPACK_DEFINE_MAP(id, type, steps, action, predict_ms, instance_id);
 };
 
 uint32_t number(const std::string& text) {
@@ -118,6 +120,13 @@ vla::Observation decode(const Request& req, bool smol) {
     return obs;
 }
 
+msgpack::sbuffer error_reply(uint64_t id, const std::string& error) {
+    msgpack::sbuffer reply;
+    msgpack::packer<msgpack::sbuffer> pack(reply);
+    pack.pack_map(2).pack("id").pack(id).pack("error").pack(error);
+    return reply;
+}
+
 msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, PolicyInfo& info) {
     uint64_t id = 0;
     msgpack::sbuffer reply;
@@ -146,14 +155,12 @@ msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, Poli
                 !std::all_of(action.begin(), action.end(), [](float x) { return std::isfinite(x); })) {
                 throw std::runtime_error("Invalid LIBERO action chunk");
             }
-            msgpack::pack(reply, Prediction{id, chunk.steps, std::move(action), ms});
+            msgpack::pack(reply, Prediction{id, chunk.steps, std::move(action), ms, info.instance_id});
         } else {
             throw std::invalid_argument("Unknown request type");
         }
     } catch (const std::exception& error) {
-        reply.clear();
-        msgpack::packer<msgpack::sbuffer> pack(reply);
-        pack.pack_map(2).pack("id").pack(id).pack("error").pack(std::string(error.what()));
+        return error_reply(id, error.what());
     }
     return reply;
 }
@@ -205,6 +212,8 @@ int main(int argc, char** argv) {
         config.auxiliary = info.model + "/mmproj.gguf";
         info.model_bytes = file_size(config.assets);
         info.mmproj_bytes = file_size(config.auxiliary);
+        std::random_device entropy;
+        info.instance_id = std::to_string(std::uniform_int_distribution<uint64_t>{}(entropy));
         const auto endpoint = "tcp://" + address + ":" + std::to_string(port);
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
@@ -223,12 +232,19 @@ int main(int argc, char** argv) {
         info.load_ms = elapsed_ms(start);
         std::cout << info.backend << " ready on " << endpoint << " (" << info.load_ms << " ms)" << std::endl;
 
+        bool multipart = false;
         while (!stopping && !(exit_on_eof && input_closed())) {
             zmq::message_t packet;
-            if (socket.recv(packet, zmq::recv_flags::none)) {
-                const auto reply = respond(packet, *policy, info);
-                socket.send(zmq::buffer(reply.data(), reply.size()), zmq::send_flags::none);
+            if (!socket.recv(packet, zmq::recv_flags::none)) continue;
+            // REP can reply only after the last frame. Never run a partial request.
+            if (packet.more()) {
+                multipart = true;
+                continue;
             }
+            const auto reply = multipart ? error_reply(0, "Expected a single request frame") :
+                respond(packet, *policy, info);
+            multipart = false;
+            socket.send(zmq::buffer(reply.data(), reply.size()), zmq::send_flags::none);
         }
     } catch (const zmq::error_t& e) {
         if (stopping && e.num() == EINTR) return 0;

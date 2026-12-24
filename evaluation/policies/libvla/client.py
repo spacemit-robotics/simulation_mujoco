@@ -31,6 +31,8 @@ class RemotePolicy:
         self.socket.connect(self.endpoint)
         hello, _ = self._exchange("hello")
         self.info = hello["policy"]
+        if not isinstance(self.info.get("instance_id"), str) or not self.info["instance_id"]:
+            raise ValueError("Missing policy server instance ID")
         backend = self.info["backend"]
         self.horizon = {"pi0_libero": 50, "smolvla": 50, "molmoact2_libero": 10}[backend]
         if not 1 <= self.action_steps <= self.horizon:
@@ -76,6 +78,8 @@ class RemotePolicy:
             reply, rtt_ms = self._exchange(
                 "predict", instruction=obs["instruction"], state=state.tolist(), cameras=cameras, width=256, height=256,
             )
+            if reply.get("instance_id") != self.info["instance_id"]:
+                raise RuntimeError("Policy server instance changed or missing; restart the evaluation")
             actions = np.asarray(reply["action"], dtype=np.float32)
             if reply["steps"] != self.horizon or actions.shape != (self.horizon * 7,) or not np.isfinite(actions).all():
                 raise ValueError("Invalid action chunk")

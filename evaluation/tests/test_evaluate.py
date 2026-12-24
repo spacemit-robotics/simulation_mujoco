@@ -365,7 +365,9 @@ class ClientTest(unittest.TestCase):
         self.addCleanup(policy.close)
         with patch("policies.libvla.client.zmq.Context") as context:
             self.socket = context.instance.return_value.socket.return_value
-            self.socket.recv.return_value = msgpack.packb({"id": 1, "type": "hello", "policy": {"backend": backend}})
+            self.socket.recv.return_value = msgpack.packb(
+                dict(id=1, type="hello", policy=dict(backend=backend, instance_id="a"))
+            )
             policy.connect(Libero.control)
         return policy
 
@@ -373,7 +375,7 @@ class ClientTest(unittest.TestCase):
         for backend, interval in (("pi0_libero", 25), ("smolvla", 10)):
             policy = self.connect(backend, interval)
             self.socket.recv.side_effect = [
-                msgpack.packb(dict(type="predict", id=i, action=[i] * 350, steps=50, predict_ms=3.0))
+                msgpack.packb(dict(type="predict", id=i, instance_id="a", action=[i] * 350, steps=50, predict_ms=3.0))
                 for i in range(2, 5)
             ]
             for _ in range(interval):
@@ -389,12 +391,46 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(policy.act(self.obs)[0], 4)
             self.assertEqual(len(policy.requests), 1)
 
+    def test_server_restart_invalidates_score(self):
+        env = Mock(control=Libero.control, info={}, max_steps=2, cases=[{"task": 0, "id": "0"}])
+        env.reset.return_value = self.obs
+        env.step.return_value = (self.obs, None)
+        chunk = dict(type="predict", action=[0] * 350, steps=50, predict_ms=1)
+        with tempfile.TemporaryDirectory() as tmp, patch("policies.libvla.client.zmq.Context") as context:
+            output = Path(tmp) / "results"
+            context.instance.return_value.socket.return_value.recv.side_effect = [
+                msgpack.packb(dict(id=1, type="hello", policy=dict(backend="smolvla", instance_id="a"))),
+                msgpack.packb(dict(id=2, instance_id="a", **chunk)),
+                msgpack.packb(dict(id=3, instance_id="b", **chunk)),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "instance changed"):
+                evaluate(env, RemotePolicy("tcp://127.0.0.1:1234", 1, 100), output)
+            report = json.loads((output / "summary.json").read_text())
+            self.assertEqual((report["status"], report["completed"]), ("incomplete", 0))
+            self.assertNotIn("success_rate", report)
+            env.step.assert_called_once()
+
+    def test_missing_server_identity(self):
+        with patch("policies.libvla.client.zmq.Context") as context:
+            policy = RemotePolicy("tcp://127.0.0.1:1234", 1, 100)
+            self.addCleanup(policy.close)
+            context.instance.return_value.socket.return_value.recv.return_value = msgpack.packb(
+                dict(id=1, type="hello", policy=dict(backend="smolvla"))
+            )
+            with self.assertRaisesRegex(ValueError, "instance ID"):
+                policy.connect(Libero.control)
+        policy = self.connect("smolvla", 1)
+        reply = dict(id=2, type="predict", action=[0] * 350, steps=50, predict_ms=1)
+        self.socket.recv.return_value = msgpack.packb(reply)
+        with self.assertRaisesRegex(RuntimeError, "instance changed"):
+            policy.act(self.obs)
+
     def test_chunk_contract(self):
         with self.assertRaises(ValueError):
             self.connect("molmoact2_libero", 25)
         for override in ({"action": []}, {"steps": 9}, {"action": [float("nan")] * 70}, {"id": 7}, {"type": "hello"}):
             policy = self.connect("molmoact2_libero", 10)
-            reply = dict(type="predict", id=2, steps=10, action=[0] * 70, predict_ms=1)
+            reply = dict(type="predict", id=2, instance_id="a", steps=10, action=[0] * 70, predict_ms=1)
             self.socket.recv.return_value = msgpack.packb({**reply, **override})
             with self.assertRaises(ValueError):
                 policy.act(self.obs)

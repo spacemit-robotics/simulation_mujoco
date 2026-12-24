@@ -161,7 +161,7 @@ endpoint=tcp://192.0.2.2:28659
 - **回合**：初态恢复后先执行 10 步空动作，不计入 Spatial 默认的 280 步预算。环境以 20 Hz 仿真，推理时暂停推进。两路 256 × 256 RGB8 各旋转 180° 一次，状态为末端位置、轴角和两个夹爪关节位置。动作是 3 维平移增量、3 维旋转增量和夹爪命令。
 - **初态复现**：仅恢复物理状态不能固定场景外观。构建、重置环境时用初态编号作为 `reset_seed`，与 K3 的策略种子分开。横评时逐回合对照 `state_sha256` 和 `first_rgb_sha256`（沉降后、旋转前的两幅原图）；不同渲染器也可能造成像素差异。
 - **重规划**：`--action-steps` 指定每次预测后执行的动作步数，默认 10 步，不能超过模型单次输出的步数。执行完指定步数后，策略根据最新观测重新预测。回合结束时丢弃剩余动作。切换回合不会重置策略随机数流，提前成功也会影响后续随机数位置。
-- **计分**：仅 `check_success()` 为真算成功。提前终止未成功、步数耗尽分别记为 `failure`、`timeout`。通信失败、无效动作或中断不算任务失败，程序非零退出，报告为 `incomplete`，不计算成功率。不要拼接重启前后的记录。
+- **计分**：仅 `check_success()` 为真算成功。提前终止未成功、步数耗尽分别记为 `failure`、`timeout`。每次预测都核对首次连接时的服务实例标识（`policy.instance_id`）。若服务重启导致标识变化、标识缺失、通信失败、动作无效或评测中断，程序非零退出，报告为 `incomplete`，不计算成功率。
 - **文件**：`episodes.jsonl` 每行一个已结束回合，包含任务、初态编号及摘要、步数、结果和预测记录。`summary.json` 记录环境版本、模型目录和文件大小、种子、连接时已完成的预测数（`policy.predictions`，新服务为 0），以及分任务和总体结果。仅使用 `complete` 的报告，同条件比较还要核对任务和初态。
 - **计时**：`policy.load_ms` 是加载耗时。`timing.count` 包括第一笔请求；`timing.first` 单列，剩余请求统计均值和最近秩 P95。K3 的 `predict_ms` 只计 `Policy::Predict`，PC 的 `rtt_ms` 从发送到收到回复，包含推理。动作队列命中不计入预测次数。纯推理性能使用模型库的 `vla_predict --benchmark`。
 
@@ -189,7 +189,14 @@ cmake -S evaluation/policies/libvla -B build/policy -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/policy --target install -j2
 ```
 
-已有 `libvla.so`、`vla_service.h` 和权重时，可省略第二个仓库和下载步骤，在新的构建目录将 `-DVLA_SOURCE_DIR=...` 换成 `-DCMAKE_PREFIX_PATH=/已有安装前缀`。K3 的配置和启动命令将 `./output/staging` 或 `output/staging` 换为 `$HOME/.local`；PC 直接在 `simulation_mujoco` 根目录按 [PC 准备](#pc-准备) 安装 Python 依赖，运行 `./evaluation/evaluate_policy.sh --render`。
+K3 的配置和启动命令将 `./output/staging` 或 `output/staging` 换为 `$HOME/.local`。PC 直接在 `simulation_mujoco` 根目录按 [PC 准备](#pc-准备) 安装 Python 依赖，运行 `./evaluation/evaluate_policy.sh --render`。
+
+已有 `libvla.so`、`vla_service.h` 和权重时，可省略第二个仓库和下载步骤，在新的构建目录将 `-DVLA_SOURCE_DIR=...` 换成 `-DCMAKE_PREFIX_PATH=/已有安装前缀`。该参数只用于构建时查找库。如果 `libvla.so` 不在系统搜索路径或服务安装目录的 `lib/` 下，启动时还需指定它所在的目录：
+
+```bash
+LD_LIBRARY_PATH="/已有安装前缀/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$HOME/.local/bin/start_policy.sh" libero smolvla
+```
 
 ## 扩展和自测
 
