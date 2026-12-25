@@ -1,0 +1,47 @@
+<mujoco model="auxiliary_actuators">
+  <compiler angle="radian"/>
+  <option gravity="0 0 0"/>
+  <worldbody>
+    <!-- A free scene object ahead of the robot: the robot base is found through its actuators. -->
+    <body name="box" pos="1 0 0.1">
+      <freejoint name="box_joint"/>
+      <geom type="box" size="0.05 0.05 0.05" mass="0.1"/>
+    </body>
+    <body name="base" pos="0 0 1">
+      <freejoint name="root"/>
+      <geom type="box" size="0.15 0.15 0.15" mass="30"/>
+      <geom name="aux_idle_cover" type="sphere" size=".005" density="0" conaffinity="0" contype="0"/>
+      <body name="link_a" pos="0 0.25 0">
+        <joint name="joint_a" type="hinge" axis="0 1 0" damping="0.05" armature="0.01"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02" mass="0.5"/>
+        <!-- Auxiliary joint between the two body joints: qpos of the body joints is not contiguous. -->
+        <body name="finger_a" pos="0 0 -0.2">
+          <joint name="finger_a_joint" type="hinge" axis="0 1 0" range="-1 1" damping="0.01" armature="0.01"/>
+          <geom name="aux_active_finger" type="capsule" fromto="0 0 0 0 0 -0.05" size="0.01" mass="0.05"/>
+        </body>
+      </body>
+      <body name="link_b" pos="0 -0.25 0">
+        <joint name="joint_b" type="hinge" axis="0 1 0" damping="0.05" armature="0.01"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02" mass="0.5"/>
+        <body name="finger_b" pos="0 0 -0.2">
+          <joint name="finger_b_joint" type="hinge" axis="0 1 0" range="-1 1" damping="0.01" armature="0.01"/>
+          <geom type="capsule" fromto="0 0 0 0 0 -0.05" size="0.01" mass="0.05"/>
+        </body>
+      </body>
+    </body>
+    <body name="door" pos="2 0 0.5">
+      <joint name="door_joint" type="hinge" axis="0 0 1" range="0 1.5" damping="1"/>
+      <geom type="box" size="0.2 0.01 0.3" pos="0.2 0 0" mass="1"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="joint_a" joint="joint_a"/>
+    <motor name="joint_b" joint="joint_b"/>
+    <motor name="finger_a" joint="finger_a_joint" ctrlrange="-1 1"/>
+    <position name="finger_b" joint="finger_b_joint" kp="2" kv="0.1"/>
+  </actuator>
+  <keyframe>
+    <!-- box(7) root(7) joint_a finger_a joint_b finger_b door. The robot part is replaced at reset. -->
+    <key name="scene_init" qpos="1 0 0.1 1 0 0 0  5 5 5 1 0 0 0  0.9 0.9 0.9 0.9  0.4"/>
+  </keyframe>
+</mujoco>

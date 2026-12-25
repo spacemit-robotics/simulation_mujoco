@@ -1,0 +1,6 @@
+simulation:
+  mujoco:
+    sim_dt: 0.001
+    viewer: false
+    init_height: 1.0
+    assist_height: 1.0

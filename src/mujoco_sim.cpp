@@ -28,9 +28,11 @@
 #include <exception>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -124,6 +126,7 @@ public:
     mjData *render_snapshot_ = nullptr;
     std::mutex snapshot_mutex_;
     bool snapshot_ready_ = false;
+    std::vector<std::pair<int, float>> snapshot_alpha_;
 #endif
     int win_width_ = kWindowWidth;
     int win_height_ = kWindowHeight;
@@ -133,6 +136,31 @@ public:
     MujocoConfig config;
     bool has_floating_base_ = false;
     int base_body_id_ = 1;
+    int base_qpos_adr_ = 0;  // 浮动基座 free 关节在 qpos / qvel 中的起点
+    int base_dof_adr_ = 0;
+    // 身体关节在 qpos / qvel 中的位置，按执行器的传动关节解析，不要求连续
+    std::vector<int> joint_qpos_adr_;
+    std::vector<int> joint_dof_adr_;
+    // 附属执行器：模型不含时三个数组为空
+    std::vector<int> aux_actuator_;
+    std::vector<int> aux_qpos_adr_;
+    std::vector<int> aux_dof_adr_;
+    std::vector<double> aux_target_;
+    // The two tools share a wrist. Preserve the compiled body tree, solver state,
+    // controller mapping and scene time when switching their shapes.
+    struct ToolGeom {
+        int id, contype, affinity;
+        float alpha;
+        bool active;
+    };
+    std::vector<ToolGeom> tool_geoms_;
+    std::vector<std::pair<int, float>> geom_alpha_;
+    bool tool_active_ = false;
+    std::unique_ptr<ToolModel> tool_;
+    mjModel *VisualModel() const { return tool_ ? tool_->VisualModel() : model; }
+    mjData *VisualData() const { return tool_ ? tool_->VisualData() : data; }
+
+    int scene_key_ = -1;  // 名为 scene_init 的关键帧，没有时为 -1
 
     // 控制器状态
     std::vector<double> target_pos_;
@@ -169,6 +197,7 @@ public:
     std::atomic<bool> respawn_{false};
     bool initial_assist_ = true;
     std::vector<std::string> scene_files_;
+    std::map<std::string, MujocoConfig> scene_configs_;  // 可切换场景各自的仿真参数，按文件名索引
     std::unique_ptr<SceneLoader> loader_;
     std::unique_ptr<SceneBundle> pending_view_;
     std::string view_path_;
@@ -225,11 +254,37 @@ public:
         return true;
     }
 
+    // 初始高度和悬挂参数随场景；用户调过的悬挂高度只在场景默认值变化时重设
+    void ApplySceneSettings(const MujocoConfig &scene) {
+        config.init_height = scene.init_height;
+        assist_kp_ = config.assist_kp = scene.assist_kp;
+        assist_kd_ = config.assist_kd = scene.assist_kd;
+        if (scene.assist_height != config.assist_height) {
+            target_assist_height_ = config.assist_height = scene.assist_height;
+        }
+    }
+
     void ApplyScene() {
         if (!loader_) return;
         auto next = loader_->Take();
         if (!next) return;
-        if (!next->Transfer(model, data)) {
+        const auto settings = scene_configs_.find(fs::path(next->path).filename().string());
+        if (settings != scene_configs_.end() && settings->second.sim_dt != config.sim_dt) {
+            // 步长决定控制周期和物理步数的对应关系，运行中不更换
+            std::cout << "[MuJoCo] kept current scene (different sim_dt, start the simulator with it): "
+                    << next->path << std::endl;
+            loader_->Release(std::move(next), false, "different sim_dt, start the simulator with it");
+            return;
+        }
+        if (next->tool && !next->tool->Matches(config.num_dof, config.auxiliary.names)) {
+            loader_->Release(std::move(next), false, "tool does not match configured auxiliary joints");
+            return;
+        }
+        if (tool_ && tool_->Attached()) {
+            loader_->Release(std::move(next), false, "exit manipulation and release the tool first");
+            return;
+        }
+        if (!next->Transfer(model, data, tool_ || next->tool)) {
             std::cout << "[MuJoCo] kept current scene (incompatible robot or changed contact): "
                     << next->path << std::endl;
             loader_->Release(std::move(next), false);
@@ -237,8 +292,12 @@ public:
         }
         std::swap(model, next->model);
         std::swap(data, next->data);
-        base_body_id_ = FindFloatingBaseBody();
-        gravity_compensation_ = mj_getTotalmass(model) * std::abs(model->opt.gravity[2]);
+        tool_.swap(next->tool);
+        BindTools(false);
+        ResolveLayout();
+        if (tool_) tool_->Project(data);
+        gravity_compensation_ = RobotMass() * std::abs(model->opt.gravity[2]);
+        if (settings != scene_configs_.end()) ApplySceneSettings(settings->second);
         SetActuationEnabled(control_enabled_);
         if (next->activate) next->activate();
         if (scene_changed_) scene_changed_(next->path);
@@ -248,7 +307,8 @@ public:
             return;
         }
 #if !defined(__riscv)
-        mj_copyData(next->front, model, data);
+        for (const auto &[id, alpha] : geom_alpha_) next->view->geom_rgba[4 * id + 3] = alpha;
+        mj_copyData(next->front, VisualModel(), VisualData());
         std::lock_guard<std::mutex> lock(snapshot_mutex_);
 #endif
         pending_view_ = std::move(next);  // K3 caller already holds data_mutex_.
@@ -310,11 +370,21 @@ public:
             const std::vector<double> &default_joint_pos,
             const std::vector<double> &kp,
             const std::vector<double> &kd,
-            bool assist) {
+            bool assist,
+            const AuxiliaryActuators &auxiliary) {
         // 加载 mujoco 自己的仿真参数
         config = MujocoConfig::FromYaml(yaml_path, robot_name, num_dof, xml_path);
         config.xml_path = fs::absolute(xml_path).lexically_normal().string();
-        scene_files_ = ReadSceneFiles(yaml_path);
+        // Optional scene packs may not be installed. Offer only loadable paths in the menu.
+        scene_files_.clear();
+        for (const auto &file : ReadSceneFiles(yaml_path)) {
+            const auto path = fs::path(config.xml_path).parent_path() / file;
+            if (fs::is_regular_file(path)) {
+                scene_files_.push_back(file);
+                scene_configs_.emplace(file,
+                    MujocoConfig::FromYaml(yaml_path, robot_name, num_dof, path.string()));
+            }
+        }
         view_path_ = fs::path(config.xml_path).filename().string();
         if (!scene_files_.empty())
             loader_ = std::make_unique<SceneLoader>(config.viewer, config.sim_dt, config.xml_path);
@@ -322,6 +392,7 @@ public:
         config.default_joint_pos = default_joint_pos;
         config.kp = kp;
         config.kd = kd;
+        config.auxiliary = auxiliary;
         std::cout << "[MuJoCo] 机器人: " << config.name << std::endl;
 
         // 加载 MuJoCo 模型
@@ -348,18 +419,19 @@ public:
         fs::current_path(old_cwd);
         if (!data) throw std::runtime_error("could not allocate MuJoCo simulation data");
 
-        // 检测浮动基座
-        has_floating_base_ = model->nq > config.num_dof;
-        base_body_id_ = FindFloatingBaseBody();
+        // 解析浮动基座、身体关节和附属执行器在模型中的位置
+        ResolveLayout();
+        BindTools(false);
 
         // 检测执行器类型
-        is_position_actuator_ = (config.num_dof > 0 && model->actuator_biastype[0] == 1);
+        is_position_actuator_ = (config.num_dof > 0 && model->nu > 0 &&
+            model->actuator_biastype[0] == mjBIAS_AFFINE);
 
         // 悬挂PD增益（从YAML配置加载，不同机器人可独立配置）
         assist_kp_ = config.assist_kp;
         assist_kd_ = config.assist_kd;
-        // 整机重力前馈：按模型总质量自动抵消重力，使悬挂稳态精确停在 assist_height
-        gravity_compensation_ = mj_getTotalmass(model) * std::abs(model->opt.gravity[2]);
+        // 整机重力前馈：按机器人自身的质量抵消重力，使悬挂稳态精确停在 assist_height
+        gravity_compensation_ = RobotMass() * std::abs(model->opt.gravity[2]);
 
         // 初始化控制器
         target_pos_ = config.default_joint_pos;
@@ -400,7 +472,7 @@ public:
 
             mjv_makeScene(model, &scn, kMaxSceneObjects);
 #if !defined(__riscv)
-            mjr_makeContext(model, &con, mjFONTSCALE_100);
+            mjr_makeContext(VisualModel(), &con, mjFONTSCALE_100);
             gl_ready_ = true;
             // 渲染不读取物理线程会修改的 model/data。
             render_model_ = mj_copyModel(nullptr, model);
@@ -419,6 +491,12 @@ public:
 #endif
         }
 
+        tool_ = ToolModel::Prepare(config.xml_path, model, data);
+        if (tool_) {
+            if (!tool_->Matches(config.num_dof, config.auxiliary.names))
+                throw std::runtime_error("detachable tool requires configured auxiliary joints");
+            SwitchTool(false, true);
+        }
         PrintInfo();
     }
 
@@ -438,13 +516,171 @@ public:
         }
     }
 
-    int FindFloatingBaseBody() {
+    // 机器人的浮动基座：首个执行器所在运动链的根部 free 关节；模型没有执行器时取首个 free 关节。
+    int FindFloatingBaseJoint() const {
+        if (model->nu > 0 && config.num_dof > 0 && model->actuator_trntype[0] == mjTRN_JOINT) {
+            const int root = model->body_rootid[model->jnt_bodyid[model->actuator_trnid[0]]];
+            if (model->body_jntnum[root] > 0 &&
+                model->jnt_type[model->body_jntadr[root]] == mjJNT_FREE) {
+                return model->body_jntadr[root];
+            }
+            return -1;
+        }
         for (int i = 0; i < model->njnt; i++) {
             if (model->jnt_type[i] == mjJNT_FREE) {
-                return model->jnt_bodyid[i];
+                return i;
             }
         }
-        return 1;
+        return -1;
+    }
+
+    // 机器人的质量：浮动基座所在运动树的全部刚体，不含场景中的其他物体。
+    double RobotMass() const {
+        if (!has_floating_base_) {
+            return mj_getTotalmass(model);
+        }
+        const int root = model->body_rootid[base_body_id_];
+        double mass = 0.0;
+        for (int i = 1; i < model->nbody; i++) {
+            if (model->body_rootid[i] == root) {
+                mass += model->body_mass[i];
+            }
+        }
+        return mass;
+    }
+
+    void ResolveLayout() {
+        const int base_joint = FindFloatingBaseJoint();
+        // 没有执行器的模型沿用原判据：qpos 比关节数多即带浮动基座
+        has_floating_base_ = base_joint >= 0 && (model->nu > 0 || model->nq > config.num_dof);
+        base_body_id_ = has_floating_base_ ? model->jnt_bodyid[base_joint] : 1;
+        base_qpos_adr_ = has_floating_base_ ? model->jnt_qposadr[base_joint] : 0;
+        base_dof_adr_ = has_floating_base_ ? model->jnt_dofadr[base_joint] : 0;
+
+        // 身体关节：前 num_dof 个执行器的传动关节；缺少执行器的关节按连续排布读取
+        const int legacy_qpos = has_floating_base_ ? base_qpos_adr_ + 7 : 0;
+        const int legacy_dof = has_floating_base_ ? base_dof_adr_ + 6 : 0;
+        joint_qpos_adr_.resize(config.num_dof);
+        joint_dof_adr_.resize(config.num_dof);
+        for (int i = 0; i < config.num_dof; i++) {
+            if (i < model->nu) {
+                if (model->actuator_trntype[i] != mjTRN_JOINT) {
+                    throw std::runtime_error("[MuJoCo] 第 " + std::to_string(i) +
+                        " 个执行器不是关节传动，无法对应身体关节");
+                }
+                const int joint = model->actuator_trnid[2 * i];
+                joint_qpos_adr_[i] = model->jnt_qposadr[joint];
+                joint_dof_adr_[i] = model->jnt_dofadr[joint];
+            } else {
+                joint_qpos_adr_[i] = legacy_qpos + i;
+                joint_dof_adr_[i] = legacy_dof + i;
+            }
+            if (joint_qpos_adr_[i] >= model->nq || joint_dof_adr_[i] >= model->nv) {
+                throw std::runtime_error("[MuJoCo] 模型的关节数少于 num_dof");
+            }
+        }
+
+        scene_key_ = mj_name2id(model, mjOBJ_KEY, "scene_init");
+        ResolveAuxiliary();
+    }
+
+    void BindTools(bool active) {
+        const auto *visual = VisualModel();
+        tool_geoms_.clear();
+        geom_alpha_.clear();
+        for (int i = 0; i < visual->ngeom; ++i) {
+            const char *name = mj_id2name(visual, mjOBJ_GEOM, i);
+            if (!name) continue;
+            const std::string_view tag(name);
+            const bool attached = tag.find("aux_active_") == 0;
+            if (!attached && tag.find("aux_idle_") != 0) continue;
+            tool_geoms_.push_back({i, visual->geom_contype[i], visual->geom_conaffinity[i],
+                visual->geom_rgba[4 * i + 3], attached});
+        }
+        geom_alpha_.reserve(tool_geoms_.size());
+        tool_active_ = !active;
+        SetTool(active);
+    }
+
+    void SetTool(bool active) {
+        if (tool_active_ == active) return;
+        auto *visual = VisualModel();
+        tool_active_ = active;
+        geom_alpha_.clear();
+        for (const auto &geom : tool_geoms_) {
+            const bool enabled = active == geom.active;
+            const int i = geom.id;
+            visual->geom_contype[i] = enabled ? geom.contype : 0;
+            visual->geom_conaffinity[i] = enabled ? geom.affinity : 0;
+            visual->geom_rgba[4 * i + 3] = enabled ? geom.alpha : 0.0F;
+            geom_alpha_.emplace_back(i, visual->geom_rgba[4 * i + 3]);
+        }
+    }
+
+    void SwitchTool(bool attach, bool reset = false) {
+        if (!tool_ || tool_->Attached() == attach) return;
+        if (attach && !reset && has_floating_base_ && (mju_norm3(data->qvel + base_dof_adr_) > 0.4 ||
+                mju_norm3(data->qvel + base_dof_adr_ + 3) > 1.0)) return;
+        if (attach) SetTool(true);
+        if (!tool_->Exchange(model, data, attach, reset)) {
+            if (attach) SetTool(false);
+            return;
+        }
+        if (!attach) SetTool(false);
+        ResolveLayout();
+        gravity_compensation_ = RobotMass() * std::abs(model->opt.gravity[2]);
+        SetActuationEnabled(control_enabled_);
+        tool_->Project(data);
+        std::cout << "[MuJoCo] tool " << (attach ? "attached" : "detached") << " nu=" << model->nu
+            << " robot_mass=" << RobotMass() << " t=" << data->time << std::endl;
+    }
+
+    void ResolveAuxiliary() {
+        auto &aux = config.auxiliary;
+        const size_t count = aux.names.size();
+        aux_actuator_.clear();
+        aux_qpos_adr_.clear();
+        aux_dof_adr_.clear();
+        aux_target_.clear();
+        if (count == 0) {
+            return;
+        }
+        if (aux.default_pos.empty()) {
+            aux.default_pos.assign(count, 0.0);
+        }
+        if (aux.default_pos.size() != count || aux.kp.size() != count || aux.kd.size() != count) {
+            throw std::runtime_error("[MuJoCo] 附属执行器的 default_pos / kp / kd 大小须与 names 相同");
+        }
+        std::vector<int> ids(count);
+        size_t found = 0;
+        std::string missing;
+        for (size_t i = 0; i < count; i++) {
+            ids[i] = mj_name2id(model, mjOBJ_ACTUATOR, aux.names[i].c_str());
+            if (ids[i] >= 0) {
+                found++;
+            } else if (missing.empty()) {
+                missing = aux.names[i];
+            }
+        }
+        if (found == 0) {
+            if (!tool_) std::cout << "[MuJoCo] 模型不含附属执行器，附属关节不可用" << std::endl;
+            return;
+        }
+        if (found != count) {
+            throw std::runtime_error("[MuJoCo] 模型缺少附属执行器: " + missing);
+        }
+        for (size_t i = 0; i < count; i++) {
+            if (ids[i] < config.num_dof || model->actuator_trntype[ids[i]] != mjTRN_JOINT) {
+                throw std::runtime_error("[MuJoCo] 附属执行器须排在身体执行器之后并采用关节传动: " +
+                    aux.names[i]);
+            }
+            const int joint = model->actuator_trnid[2 * ids[i]];
+            aux_actuator_.push_back(ids[i]);
+            aux_qpos_adr_.push_back(model->jnt_qposadr[joint]);
+            aux_dof_adr_.push_back(model->jnt_dofadr[joint]);
+        }
+        aux_target_ = aux.default_pos;
+        std::cout << "[MuJoCo] 附属执行器: " << count << std::endl;
     }
 
     // ==================== 窗口 / GL 后端 ====================
@@ -642,14 +878,14 @@ public:
     void RenderLoop() {
         try {
             WindowInit();  // 本线程创建 X11 窗口 + GLX 上下文 + glXMakeCurrent
-            mjr_makeContext(model, &con, mjFONTSCALE_100);
+            mjr_makeContext(VisualModel(), &con, mjFONTSCALE_100);
             gl_ready_ = true;
             while (render_running_ && !should_close_) {
                 if (loader_) RefreshView();
                 {
                     std::lock_guard<std::mutex> lk(data_mutex_);
                     if (pending_view_) continue;
-                    mjv_updateScene(model, data, &opt, nullptr, &cam, mjCAT_ALL, &scn);
+                    mjv_updateScene(VisualModel(), VisualData(), &opt, nullptr, &cam, mjCAT_ALL, &scn);
                 }
                 mjrRect viewport = {0, 0, win_width_, win_height_};
                 if (overlay_) overlay_(&scn);
@@ -735,30 +971,40 @@ public:
     // ==================== 仿真控制 ====================
 
     void Reset() {
-        // 首先重置所有 qpos 到模型默认值
-        mju_copy(data->qpos, model->qpos0, model->nq);
+        if (tool_) SwitchTool(false, true);
+        else SetTool(false);
+        // 首先重置所有 qpos：场景带 scene_init 关键帧时取关键帧，否则取模型默认值
+        mju_copy(data->qpos,
+            scene_key_ >= 0 ? model->key_qpos + scene_key_ * model->nq : model->qpos0, model->nq);
+        if (tool_) tool_->ResetPose(data);
 
         // 设置浮动基座位置
         if (has_floating_base_) {
-            data->qpos[0] = 0;
-            data->qpos[1] = 0;
-            data->qpos[2] = config.init_height;
-            data->qpos[3] = 1;  // w
-            data->qpos[4] = 0;  // x
-            data->qpos[5] = 0;  // y
-            data->qpos[6] = 0;  // z
+            mjtNum *base = data->qpos + base_qpos_adr_;
+            base[0] = 0;
+            base[1] = 0;
+            base[2] = config.init_height;
+            base[3] = 1;  // w
+            base[4] = 0;  // x
+            base[5] = 0;  // y
+            base[6] = 0;  // z
         }
 
         // 根据 actuator->joint 映射设置关节位置
         for (int i = 0; i < model->nu && i < config.num_dof; i++) {
-            int jnt_id = model->actuator_trnid[2 * i];
-            int qpos_adr = model->jnt_qposadr[jnt_id];
-            data->qpos[qpos_adr] = config.default_joint_pos[i];
+            data->qpos[joint_qpos_adr_[i]] = config.default_joint_pos[i];
+        }
+        for (size_t i = 0; i < aux_actuator_.size(); i++) {
+            data->qpos[aux_qpos_adr_[i]] = config.auxiliary.default_pos[i];
+        }
+        if (!aux_actuator_.empty()) {
+            aux_target_ = config.auxiliary.default_pos;
         }
 
         mju_zero(data->qvel, model->nv);
         for (int i = 0; i < model->neq; ++i) data->eq_active[i] = model->eq_active0[i];
         mj_forward(model, data);
+        if (tool_) tool_->Project(data);
         step_count_ = 0;
         target_pos_ = config.default_joint_pos;
         target_vel_.assign(config.num_dof, 0.0);
@@ -803,21 +1049,24 @@ public:
         const double max_force_z = std::max(1000.0, assist_kp_ * kForceScaleZ);
         const double max_force_rot = std::max(50.0, assist_kp_ * kForceScaleRot);
 
+        const mjtNum *base_pos = data->qpos + base_qpos_adr_;
+        const mjtNum *base_vel = data->qvel + base_dof_adr_;
+
         // 位置恢复力 (x, y)
         for (int i = 0; i < 2; i++) {
-            double force = -assist_kp_ * 0.5 * data->qpos[i] - assist_kd_ * 0.5 * data->qvel[i];
+            double force = -assist_kp_ * 0.5 * base_pos[i] - assist_kd_ * 0.5 * base_vel[i];
             ClipValue(force, max_force_xy);
             data->xfrc_applied[base_body_id_ * 6 + i] = force;
         }
 
         // z 方向悬挂（使用当前悬挂高度）+ 重力补偿
         double force_z =
-            assist_kp_ * (current_assist_height_ - data->qpos[2]) - assist_kd_ * data->qvel[2];
+            assist_kp_ * (current_assist_height_ - base_pos[2]) - assist_kd_ * base_vel[2];
         ClipValue(force_z, max_force_z);
         data->xfrc_applied[base_body_id_ * 6 + 2] = force_z + gravity_compensation_;
 
         // 姿态恢复力
-        const mjtNum *q = data->qpos + 3;
+        const mjtNum *q = base_pos + 3;
         double roll =
             std::atan2(2 * (q[0] * q[1] + q[2] * q[3]), 1 - 2 * (q[1] * q[1] + q[2] * q[2]));
         double pitch = std::asin(std::clamp(2 * (q[0] * q[2] - q[3] * q[1]), -1.0, 1.0));
@@ -826,7 +1075,7 @@ public:
 
         double angles[3] = {roll, pitch, yaw};
         for (int i = 0; i < 3; i++) {
-            double force = -assist_kp_ * angles[i] - assist_kd_ * data->qvel[3 + i];
+            double force = -assist_kp_ * angles[i] - assist_kd_ * base_vel[3 + i];
             ClipValue(force, max_force_rot);
             data->xfrc_applied[base_body_id_ * 6 + 3 + i] = force;
         }
@@ -847,11 +1096,8 @@ public:
         SetActuationEnabled(true);
 
         for (int i = 0; i < model->nu && i < config.num_dof; i++) {
-            // 获取执行器对应的 joint id
-            int jnt_id = model->actuator_trnid[2 * i];  // transmission target joint
-            // 获取该 joint 在 qpos 中的起始地址
-            int qpos_adr = model->jnt_qposadr[jnt_id];
-            int qvel_adr = model->jnt_dofadr[jnt_id];
+            const int qpos_adr = joint_qpos_adr_[i];
+            const int qvel_adr = joint_dof_adr_[i];
 
             if (is_position_actuator_) {
                 data->ctrl[i] = target_pos_[i];
@@ -864,6 +1110,18 @@ public:
                 data->ctrl[i] = 0.0;  // kp/kd 未配置时关节被动（assist 兜底）
             }
         }
+
+        // 附属执行器：position 执行器写目标位置，motor 执行器按配置的 PD 计算力矩
+        for (size_t i = 0; i < aux_actuator_.size(); i++) {
+            const int actuator = aux_actuator_[i];
+            if (model->actuator_biastype[actuator] == mjBIAS_AFFINE) {
+                data->ctrl[actuator] = aux_target_[i];
+            } else {
+                data->ctrl[actuator] =
+                    config.auxiliary.kp[i] * (aux_target_[i] - data->qpos[aux_qpos_adr_[i]]) -
+                    config.auxiliary.kd[i] * data->qvel[aux_dof_adr_[i]];
+            }
+        }
     }
 
     void Step() {
@@ -873,6 +1131,7 @@ public:
         ApplyAssistForce();
         ApplyControl();
         mj_step(model, data);
+        if (tool_) tool_->Project(data);
         step_count_++;
     }
 
@@ -881,7 +1140,8 @@ public:
         // 画面允许丢帧；物理步进和通信不等待渲染方交换快照。
         std::unique_lock<std::mutex> lock(snapshot_mutex_, std::try_to_lock);
         if (!lock.owns_lock() || pending_view_) return;
-        mj_copyData(render_snapshot_, model, data);
+        mj_copyData(render_snapshot_, VisualModel(), VisualData());
+        snapshot_alpha_ = geom_alpha_;
         snapshot_ready_ = true;
     }
 
@@ -892,6 +1152,7 @@ public:
             std::lock_guard<std::mutex> lock(snapshot_mutex_);
             if (snapshot_ready_) {
                 std::swap(render_data_, render_snapshot_);
+                for (const auto &[id, alpha] : snapshot_alpha_) render_model_->geom_rgba[4 * id + 3] = alpha;
                 snapshot_ready_ = false;
             }
         }
@@ -942,34 +1203,36 @@ public:
         state.joint_pos.resize(config.num_dof, 0.0);
         state.joint_vel.resize(config.num_dof, 0.0);
 
+        // 关节状态
+        for (int i = 0; i < config.num_dof; i++) {
+            state.joint_pos[i] = data->qpos[joint_qpos_adr_[i]];
+            state.joint_vel[i] = data->qvel[joint_dof_adr_[i]];
+        }
+        const size_t aux_count = aux_actuator_.size();
+        state.aux_joint_pos.resize(aux_count);
+        state.aux_joint_vel.resize(aux_count);
+        for (size_t i = 0; i < aux_count; i++) {
+            state.aux_joint_pos[i] = data->qpos[aux_qpos_adr_[i]];
+            state.aux_joint_vel[i] = data->qvel[aux_dof_adr_[i]];
+        }
+
         if (has_floating_base_) {
+            const mjtNum *base_pos = data->qpos + base_qpos_adr_;
+            const mjtNum *base_vel = data->qvel + base_dof_adr_;
             // 基座位置
             for (int i = 0; i < 3; i++)
-                state.base_pos[i] = data->qpos[i];
+                state.base_pos[i] = base_pos[i];
             // 基座姿态（四元数）
             for (int i = 0; i < 4; i++)
-                state.base_quat[i] = data->qpos[3 + i];
+                state.base_quat[i] = base_pos[3 + i];
             // 基座速度（线速度 + 角速度）
             for (int i = 0; i < 6; i++)
-                state.base_vel[i] = data->qvel[i];
-
-            // 关节状态
-            for (int i = 0; i < config.num_dof; i++) {
-                state.joint_pos[i] = data->qpos[7 + i];
-                state.joint_vel[i] = data->qvel[6 + i];
-            }
+                state.base_vel[i] = base_vel[i];
 
             // 更新 IMU 数据（从 base_quat 和 base_vel 计算 rpy 和 gyro）
             ComputeImuData(state);
-        } else {
-            // 无浮动基座：基座状态保持默认值（零）
-            // 关节状态
-            for (int i = 0; i < config.num_dof; i++) {
-                state.joint_pos[i] = data->qpos[i];
-                state.joint_vel[i] = data->qvel[i];
-            }
-            // rpy 和 gyro 保持默认值（零）
         }
+        // 无浮动基座：基座状态、rpy 和 gyro 保持默认值（零）
 
         state.time = data->time;
         return state;
@@ -983,6 +1246,9 @@ public:
         frame.model = model;
         frame.data = data;
         frame.base_body_id = base_body_id_;
+        frame.geom_alpha = &geom_alpha_;
+        frame.visual_model = VisualModel();
+        frame.visual_data = VisualData();
         observe_fn_(GetState(), frame);
     }
 
@@ -1058,10 +1324,12 @@ Simulator::Simulator(const std::string &yaml_path,
                     const std::vector<double> &default_joint_pos,
                     const std::vector<double> &kp,
                     const std::vector<double> &kd,
-                    bool assist)
+                    bool assist,
+                    const AuxiliaryActuators &auxiliary)
     : impl_(std::make_unique<Impl>()) {
     try {
-        impl_->Init(yaml_path, robot_name, num_dof, xml_path, default_joint_pos, kp, kd, assist);
+        impl_->Init(yaml_path, robot_name, num_dof, xml_path, default_joint_pos, kp, kd, assist,
+            auxiliary);
     } catch (...) {
         impl_->Cleanup();
         throw;
@@ -1137,6 +1405,10 @@ void Simulator::Run(StepFn step_fn, std::function<bool()> continue_fn, double du
             }
 #endif
             next_step_time += step_period;
+            // A slow scene may fall far behind wall time. Never replay that backlog at
+            // full CPU speed against a controller that still runs on a real-time clock.
+            const auto finished = std::chrono::steady_clock::now();
+            if (finished - next_step_time > 2 * step_period) next_step_time = finished;
             std::this_thread::sleep_until(next_step_time);
         }
     };
@@ -1202,6 +1474,19 @@ SimState Simulator::GetState() const {
 
 void Simulator::SetControl(const SimControl &ctrl) {
     impl_->control_enabled_ = ctrl.enable;
+    if (impl_->tool_) {
+        const bool requested = ctrl.enable && !ctrl.aux_target_pos.empty() &&
+            ctrl.aux_target_pos.size() == impl_->config.auxiliary.names.size();
+        if (!requested && impl_->tool_active_) impl_->aux_target_ = impl_->config.auxiliary.default_pos;
+        impl_->SwitchTool(requested);
+    } else if (!impl_->tool_geoms_.empty()) {
+        if (!ctrl.enable || ctrl.aux_target_pos.empty()) {
+            if (impl_->tool_active_) impl_->aux_target_ = impl_->config.auxiliary.default_pos;
+            impl_->SetTool(false);
+        } else if (ctrl.aux_target_pos.size() == impl_->aux_target_.size()) {
+            impl_->SetTool(true);
+        }
+    }
     if (!impl_->control_enabled_)
         return;
 
@@ -1209,6 +1494,10 @@ void Simulator::SetControl(const SimControl &ctrl) {
     impl_->target_vel_ = ctrl.target_vel;
     impl_->current_kp_ = ctrl.kp;
     impl_->current_kd_ = ctrl.kd;
+    // 附属目标大小不符或模型不含附属执行器时保持上一次目标
+    if (!impl_->aux_target_.empty() && ctrl.aux_target_pos.size() == impl_->aux_target_.size()) {
+        impl_->aux_target_ = ctrl.aux_target_pos;
+    }
 }
 
 void Simulator::SetOverlayCallback(std::function<void(void *)> fn) {
@@ -1225,7 +1514,7 @@ bool Simulator::RequestScene(std::size_t index) {
 
 void Simulator::SetScenePrepareCallback(ScenePrepareFn fn) {
     if (fn) {
-        auto activate = fn(impl_->model);
+        auto activate = fn(impl_->VisualModel());
         if (activate) activate();
     }
     impl_->scene_prepare_ = std::move(fn);

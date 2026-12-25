@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mujoco_sim {
@@ -32,6 +33,9 @@ struct SimState {
     std::array<double, 3> gyro = {};
     std::array<double, 3> rpy = {};
     double time = 0.0;
+    // 附属关节，顺序与 AuxiliaryActuators::names 相同；模型不含附属执行器时为空
+    std::vector<double> aux_joint_pos;
+    std::vector<double> aux_joint_vel;
 };
 
 /**
@@ -43,6 +47,22 @@ struct SimControl {
     std::vector<double> target_vel;
     std::vector<double> kp;
     std::vector<double> kd;
+    // 附属执行器的目标位置，顺序与 AuxiliaryActuators::names 相同；为空时保持上一次目标
+    std::vector<double> aux_target_pos;
+};
+
+/**
+ * @brief 身体 num_dof 个关节之外的附属执行器（灵巧手、夹爪等）
+ *
+ * 按名字在模型中查找。模型不含其中任何一个时，这组执行器视为不存在：状态为空，
+ * 目标被忽略；只含一部分时构造失败。position 执行器直接写入目标位置，
+ * motor 执行器按 kp / kd 计算力矩，受执行器自身的 ctrlrange 限制。
+ */
+struct AuxiliaryActuators {
+    std::vector<std::string> names;
+    std::vector<double> default_pos;  ///< 初始位置和未收到目标时的目标；为空表示全零
+    std::vector<double> kp;           ///< motor 执行器的刚度，大小与 names 相同
+    std::vector<double> kd;           ///< motor 执行器的阻尼，大小与 names 相同
 };
 
 /**
@@ -68,6 +88,7 @@ struct MujocoConfig {
     std::vector<double> kp;
     std::vector<double> kd;
     std::vector<double> default_joint_pos;
+    AuxiliaryActuators auxiliary;
 
     /**
      * @brief 从 YAML 文件加载 mujoco 自己的仿真参数
@@ -108,6 +129,11 @@ struct ObserveFrame {
     const void *model = nullptr;
     const void *data = nullptr;
     int base_body_id = -1;
+    // Sparse visibility changes for independent render models. Valid only during the callback.
+    const std::vector<std::pair<int, float>> *geom_alpha = nullptr;
+    // Renderers keep the scene mesh layout even when physics has detached a tool.
+    const void *visual_model = nullptr;
+    const void *visual_data = nullptr;
 };
 
 using ObserveFn = std::function<void(const SimState &, const ObserveFrame &)>;
@@ -131,6 +157,12 @@ public:
      * @param kp MuJoCo 启动初始 PD 刚度（可选，空则关节被动；进入 RL 后由控制命令覆盖）
      * @param kd MuJoCo 启动初始 PD 阻尼（可选，与 kp 配对）
      * @param assist 是否启用悬挂保护
+     * @param auxiliary 附属执行器（可选）
+     *
+     * 机器人的前 num_dof 个执行器对应 num_dof 个身体关节，关节在 qpos 中的位置按
+     * 执行器的传动关节查找，不要求连续。机器人以外的物体可以带自己的关节。
+     * 模型中名为 scene_init 的关键帧给出这些物体的初始 qpos；机器人的基座和关节
+     * 仍按 init_height 和 default_joint_pos 重置。
      */
     Simulator(const std::string &yaml_path,
             const std::string &robot_name,
@@ -139,7 +171,8 @@ public:
             const std::vector<double> &default_joint_pos,
             const std::vector<double> &kp = {},
             const std::vector<double> &kd = {},
-            bool assist = true);
+            bool assist = true,
+            const AuxiliaryActuators &auxiliary = {});
     ~Simulator();
 
     // 禁止拷贝
@@ -211,7 +244,7 @@ public:
 
     /**
      * @brief 设置完整的控制指令
-     * @param ctrl 控制指令（包含 enable, target_pos, target_vel, kp, kd）
+     * @param ctrl 控制指令（包含 enable, target_pos, target_vel, kp, kd，以及可选的 aux_target_pos）
      */
     void SetControl(const SimControl &ctrl);
 

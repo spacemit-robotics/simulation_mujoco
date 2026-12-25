@@ -27,9 +27,10 @@ bool SameValues(const mjtNum *a, const mjtNum *b, int n) {
 
 // Number moving bodies and their ancestors in tree order, ignoring static scenery.
 struct RobotBodies {
-    explicit RobotBodies(const mjModel *m) : index(m->nbody, -1) {
+    explicit RobotBodies(const mjModel *m, int root = -1) : index(m->nbody, -1) {
         index[0] = 0;
         for (int i = m->nbody - 1; i > 0; --i) {
+            if (root >= 0 && m->body_rootid[i] != root) continue;
             if (m->body_weldid[i] || index[i] >= 0) index[i] = index[m->body_parentid[i]] = 0;
         }
         for (int i = 0; i < m->nbody; ++i) {
@@ -66,8 +67,8 @@ bool HasContact(const mjModel *m, const mjData *d, const RobotBodies &bodies, co
         const auto &c = d->contact[i];
         if (c.geom[0] < 0 || c.geom[1] < 0) continue;
         int a = m->geom_bodyid[c.geom[0]], b = m->geom_bodyid[c.geom[1]];
-        if ((m->body_weldid[a] == 0) == (m->body_weldid[b] == 0)) continue;
-        const bool robot_first = m->body_weldid[a] != 0;
+        const bool robot_first = bodies.index[a] > 0;
+        if (robot_first == (bodies.index[b] > 0)) continue;
         // MuJoCo orients the normal from geom[0] to geom[1]; compare toward the robot in both maps.
         const double sign = robot_first == other_robot_first ? 1.0 : -1.0;
         if (bodies.index[robot_first ? a : b] == robot_body &&
@@ -83,9 +84,9 @@ bool ContactsMatch(const mjModel *a, const mjData *da, const RobotBodies &left, 
         const auto &c = da->contact[i];
         if (c.geom[0] < 0 || c.geom[1] < 0 || c.dist > 0.001) continue;
         int x = a->geom_bodyid[c.geom[0]], y = a->geom_bodyid[c.geom[1]];
-        if ((a->body_weldid[x] == 0) == (a->body_weldid[y] == 0)) continue;
-        const int body = left.index[a->body_weldid[x] ? x : y];
-        if (!HasContact(b, db, right, c, body, a->body_weldid[x] != 0, check_depth)) return false;
+        if ((left.index[x] > 0) == (left.index[y] > 0)) continue;
+        const int body = left.index[left.index[x] > 0 ? x : y];
+        if (!HasContact(b, db, right, c, body, left.index[x] > 0, check_depth)) return false;
     }
     return true;
 }
@@ -99,20 +100,44 @@ SceneBundle::~SceneBundle() {
     if (model) mj_deleteModel(model);
 }
 
-bool SceneBundle::Transfer(const mjModel *old, mjData *state) {
-    // Only the static environment may differ. Unsupported state layouts are
-    // rejected, never truncated or zeroed to make an incompatible map fit.
-    if (old->nq != model->nq || old->nv != model->nv || old->njnt != model->njnt ||
-            old->nu != model->nu || old->na != model->na || old->nmocap || model->nmocap ||
+// A furnished scene may append independent, passive joints after the robot.
+// Never permit a different robot, interleaved joints, or a second driven root.
+static int RobotPrefix(const mjModel *m, int *root) {
+    if (m->nu == 0 || m->actuator_trntype[0] != mjTRN_JOINT) return -1;
+    *root = m->body_rootid[m->jnt_bodyid[m->actuator_trnid[0]]];
+    int n = 0;
+    while (n < m->njnt && m->body_rootid[m->jnt_bodyid[n]] == *root) ++n;
+    for (int i = n; i < m->njnt; ++i) {
+        if (m->body_rootid[m->jnt_bodyid[i]] == *root) return -1;
+    }
+    for (int i = 0; i < m->nu; ++i) {
+        if (m->actuator_trntype[i] != mjTRN_JOINT || m->actuator_trnid[2*i] >= n) return -1;
+    }
+    return n;
+}
+
+bool SceneBundle::Transfer(const mjModel *old, mjData *state, bool movable_scene) {
+    if (old->nu != model->nu || old->na != model->na || old->nmocap || model->nmocap ||
             old->nplugin || model->nplugin || old->neq || model->neq) return false;
-    const RobotBodies from(old), to(model);
+    int left = -1, right = -1, joints = model->njnt;
+    if (movable_scene) {
+        joints = RobotPrefix(model, &right);
+        if (joints <= 0 || RobotPrefix(old, &left) != joints) return false;
+    } else if (old->njnt != joints) {
+        return false;
+    }
+    const int nq = joints == model->njnt ? model->nq : model->jnt_qposadr[joints];
+    const int nv = joints == model->njnt ? model->nv : model->jnt_dofadr[joints];
+    if ((joints == old->njnt ? old->nq : old->jnt_qposadr[joints]) != nq ||
+        (joints == old->njnt ? old->nv : old->jnt_dofadr[joints]) != nv) return false;
+    const RobotBodies from(old, left), to(model, right);
     if (!SameBodies(old, from, model, to) ||
-            (old->nq && (!SameValues(old->qpos0, model->qpos0, old->nq) ||
-                        !SameValues(old->qpos_spring, model->qpos_spring, old->nq)))) return false;
-    if (old->nv && (!SameValues(old->dof_damping, model->dof_damping, old->nv) ||
-                    !SameValues(old->dof_armature, model->dof_armature, old->nv) ||
-                    !SameValues(old->dof_frictionloss, model->dof_frictionloss, old->nv))) return false;
-    for (int i = 0; i < old->njnt; ++i) {
+            (nq && (!SameValues(old->qpos0, model->qpos0, nq) ||
+                        !SameValues(old->qpos_spring, model->qpos_spring, nq)))) return false;
+    if (nv && (!SameValues(old->dof_damping, model->dof_damping, nv) ||
+                    !SameValues(old->dof_armature, model->dof_armature, nv) ||
+                    !SameValues(old->dof_frictionloss, model->dof_frictionloss, nv))) return false;
+    for (int i = 0; i < joints; ++i) {
         if (!SameName(old, i, model, i, mjOBJ_JOINT) || old->jnt_type[i] != model->jnt_type[i] ||
                 old->jnt_limited[i] != model->jnt_limited[i] || old->jnt_margin[i] != model->jnt_margin[i] ||
                 old->jnt_stiffness[i] != model->jnt_stiffness[i] ||
@@ -148,9 +173,9 @@ bool SceneBundle::Transfer(const mjModel *old, mjData *state) {
                 old->actuator_dyntype[i] != model->actuator_dyntype[i] ||
                 old->actuator_biastype[i] != model->actuator_biastype[i]) return false;
     }
-    mju_copy(data->qpos, state->qpos, model->nq);
-    mju_copy(data->qvel, state->qvel, model->nv);
-    mju_copy(data->qacc_warmstart, state->qacc_warmstart, model->nv);
+    mju_copy(data->qpos, state->qpos, nq);
+    mju_copy(data->qvel, state->qvel, nv);
+    mju_copy(data->qacc_warmstart, state->qacc_warmstart, nv);
     mju_copy(data->ctrl, state->ctrl, model->nu);
     if (model->na) mju_copy(data->act, state->act, model->na);
     data->time = state->time;
@@ -190,13 +215,13 @@ std::string SceneLoader::StatusText() {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_;
 }
-void SceneLoader::Release(std::unique_ptr<SceneBundle> retired, bool switched) {
+void SceneLoader::Release(std::unique_ptr<SceneBundle> retired, bool switched, const std::string &reason) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (switched) {
         active_ = retired->path;
         status_ = "Active: " + std::filesystem::path(active_).filename().string();
     } else {
-        status_ = "Kept current scene: different robot or changed support/contact";
+        status_ = "Kept current scene: " + reason;
     }
     retired_ = std::move(retired);
     cv_.notify_one();
@@ -239,6 +264,11 @@ void SceneLoader::Work() {
 #endif
             }
             if (prepare) next->activate = prepare(next->model);
+            next->tool = ToolModel::Prepare(path, next->model, next->data);
+            if (next->tool) {
+                next->tool->Exchange(next->model, next->data, false, true);
+                next->tool->ResetPose(next->data);
+            }
             std::lock_guard<std::mutex> lock(mutex_);
             ready_ = std::move(next);
         } catch (const std::exception &e) {

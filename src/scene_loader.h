@@ -9,6 +9,7 @@
 
 #include <mujoco/mujoco.h>
 #include "mujoco_sim.h"
+#include "tool_model.h"
 
 #include <condition_variable>
 #include <memory>
@@ -23,11 +24,12 @@ std::vector<std::string> ReadSceneFiles(const std::string &yaml_path);
 
 struct SceneBundle {
     std::string path;
+    std::unique_ptr<ToolModel> tool;
     std::function<void()> activate;
     mjModel *model = nullptr, *view = nullptr;
     mjData *data = nullptr, *front = nullptr, *back = nullptr;
     ~SceneBundle();
-    bool Transfer(const mjModel *old, mjData *state);
+    bool Transfer(const mjModel *old, mjData *state, bool movable_scene = false);
 };
 
 class SceneLoader {
@@ -36,7 +38,8 @@ public:
     ~SceneLoader();
     bool Request(const std::string &path, ScenePrepareFn prepare);
     std::unique_ptr<SceneBundle> Take();
-    void Release(std::unique_ptr<SceneBundle> retired, bool switched);
+    void Release(std::unique_ptr<SceneBundle> retired, bool switched,
+        const std::string &reason = "different robot or changed support/contact");
     std::string StatusText();
 private:
     void Work();

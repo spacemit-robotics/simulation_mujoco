@@ -15,6 +15,8 @@
 - 悬挂保护（assist）：可动态调节高度，防止机器人摔倒损坏
 - 每步回调（StepFn）允许调用方读取状态、下发控制指令，以及调用 `ReleaseEquality(name)` 解除场景中指定的等式约束。仅可在当前仿真实例的 StepFn 内调用，其他调用抛出 `std::logic_error`。名称不存在时抛出 `std::invalid_argument`。重置后恢复 XML 中的初始激活状态。
 - 运行时长控制：可指定时长，也可由窗口关闭或调用方的停止条件结束
+- 附属执行器：身体关节之外的执行器（灵巧手、夹爪等）按名字接入，单独给目标、单独回传状态
+- 带物体的场景：场景里的门、抽屉、可移动物体可以有自己的关节，初始状态由场景 XML 的关键帧给出
 - 键盘交互：悬挂高度调节、重置等
 - 平台：x86_64（PC 仿真）+ riscv64（K3 板卡，板上原生编译）
 
@@ -101,7 +103,7 @@ cd ~/spacemit_robot
 | :--- | :--- |
 | `F` | 切换悬挂保护开/关 |
 | `Backspace` | 在当前场景从出生点重新开始。独立仿真器复位物理状态；启动器可接管此键重启整个仿真。 |
-| `Tab` | 打开或关闭场景菜单。机型通过 `simulation.mujoco.scene_files` 列出可切换的 XML，路径相对于启动场景。 |
+| `Tab` | 打开或关闭场景菜单。机型通过 `simulation.mujoco.scene_files` 列出可切换的 XML，路径相对于启动场景，菜单只列出启动时已安装的 XML。 |
 | `↑/↓` | 菜单打开时选择场景，关闭时调节悬挂高度（±5 cm）。 |
 | `Enter` / `Esc` | 确认切换 / 取消选择。窗口左上角显示切换结果。 |
 | `R` | 重置悬挂高度到 YAML 默认值 |
@@ -122,6 +124,8 @@ scripts/test/robot-test run  components/simulation/mujoco --scope manual # 渲�
 
 PR 档覆盖错误处理和无窗口物理仿真；真实窗口测试需要桌面会话，归 manual。
 PC 构建另提供无需显示器的 CTest `mujoco_render_threading`，检查绘图耗时不阻塞物理回调，并覆盖退出和异常处理。
+`mujoco_scene_transfer` 覆盖支撑面校验、被动物体、动态换装、接触保护和关键帧映射。
+`mujoco_auxiliary_actuators` 检查按执行器映射的身体关节、附属执行器和 `scene_init` 关键帧；`mujoco_scene_settings` 检查场景级参数，以及场景里有其他刚体时悬挂保护仍把机器人保持在 `assist_height`。
 
 ## 详细使用
 
@@ -145,6 +149,7 @@ PC 构建另提供无需显示器的 CTest `mujoco_render_threading`，检查绘
 | `gyro` | `std::array<double, 3>` | 角速度（从 base_vel 提取） |
 | `rpy` | `std::array<double, 3>` | 欧拉角（从 base_quat 计算） |
 | `time` | `double` | 仿真时间（s） |
+| `aux_joint_pos` / `aux_joint_vel` | `std::vector<double>` | 附属关节位置、速度，顺序同 `AuxiliaryActuators::names`；模型不含附属执行器时为空 |
 
 **`SimControl`** — 发给仿真器的控制指令：
 
@@ -155,6 +160,15 @@ PC 构建另提供无需显示器的 CTest `mujoco_render_threading`，检查绘
 | `target_vel` | `std::vector<double>` | 目标关节速度 |
 | `kp` | `std::vector<double>` | 各关节 PD 刚度 |
 | `kd` | `std::vector<double>` | 各关节 PD 阻尼 |
+| `aux_target_pos` | `std::vector<double>` | 附属执行器的目标位置，顺序同 `AuxiliaryActuators::names`。默认空值保持原目标，启用下述换装时空值收回工具 |
+
+**`AuxiliaryActuators`** — 身体 `num_dof` 个关节之外的执行器：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `names` | `std::vector<std::string>` | 模型中的执行器名，决定附属关节的顺序 |
+| `default_pos` | `std::vector<double>` | 初始位置，也是收到目标之前的目标；为空表示全零 |
+| `kp` / `kd` | `std::vector<double>` | `motor` 执行器的 PD 增益，大小与 `names` 相同；`position` 执行器直接写入目标位置，不使用这两项 |
 
 #### `MujocoConfig` (仿真配置)
 
@@ -177,8 +191,10 @@ PC 构建另提供无需显示器的 CTest `mujoco_render_threading`，检查绘
 | `assist_kd` | `double` | 悬挂 PD 阻尼，默认 100.0 |
 | `sim_dt` | `double` | 仿真时间步长（s） |
 | `viewer` | `bool` | 是否创建窗口并渲染，默认 true；设为 false 时仅运行物理仿真 |
+| `scenes.<场景文件名>` | 参数表 | 可选：该场景对上面六个参数（`init_height`、`assist_height`、`assist_kp`、`assist_kd`、`sim_dt`、`viewer`）的覆盖，未列出的沿用公共值 |
 | `kp` / `kd` | `std::vector<double>` | 各关节 PD 增益，大小 = num_dof |
 | `default_joint_pos` | `std::vector<double>` | 默认关节角度（初始站立姿态），大小 = num_dof |
+| `auxiliary` | `AuxiliaryActuators` | 附属执行器（调用方传入，可为空） |
 
 #### `Simulator` (仿真器)
 
@@ -186,7 +202,7 @@ MuJoCo 仿真器主类，内部管理物理步进、实时同步、渲染和悬�
 
 | 接口名称 | 参数类型 | 返回值 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| 构造 | `yaml_path, robot_name, num_dof, xml_path, default_joint_pos, kp={}, kd={}, assist=true` | — | 加载 `simulation.mujoco` 仿真参数并初始化 MuJoCo 场景；`default_joint_pos` 必传，`kp/kd` 为 MuJoCo 启动初始增益（可选） |
+| 构造 | `yaml_path, robot_name, num_dof, xml_path, default_joint_pos, kp={}, kd={}, assist=true, auxiliary={}` | — | 加载 `simulation.mujoco` 仿真参数并初始化 MuJoCo 场景；`default_joint_pos` 必传，`kp/kd` 为 MuJoCo 启动初始增益（可选），`auxiliary` 为附属执行器（可选） |
 | `Reset` | — | `void` | 重置仿真到初始状态 |
 | `SetScenePrepareCallback` | `ScenePrepareFn` | `void` | 在运行前注册，立即为初始模型准备并启用资源。切换时后台线程先准备资源，兼容性检查通过后物理线程才调用返回的启用函数。启用函数应只交换资源，避免阻塞或抛出异常。 |
 | `SetOverlayCallback` | `std::function<void(void *)>` | `void` | 在渲染线程更新场景后、绘制前向 `mjvScene` 添加装饰几何体。 |
@@ -220,6 +236,17 @@ using StepFn = std::function<std::optional<SimControl>(const SimState &)>;
 2. **平台支持**：x86_64 + riscv64（K3）。CMakeLists.txt 通过 `CMAKE_SYSTEM_PROCESSOR` 检测架构并选择对应预编译包来源与渲染依赖（x86 → glfw；riscv → gl4es libGL + X11 + pthread，gl4es 由 FindGL4ES 自动获取编译）；其余架构（如 aarch64）自动跳过。K3 经 gl4es 走 PowerVR 硬件 GLES，见"平台/渲染说明"。
 3. **线程与回调**：PC 开窗模式须在主线程构造、运行和销毁 `Simulator`；`StepFn`、`ObserveFn`、`continue_fn` 在内部物理线程执行。K3 和无窗口模式的回调在调用 `Run()` 的线程执行。调用方跨线程共享数据时须自行同步；回调异常会传给 `Run()` 调用方。耗时回调仍会影响物理实时性。
 4. **类型边界**：`SimState` / `SimControl` 是模块自有类型，不依赖任何外部数据结构。调用方负责在 SimState/SimControl 和其自身使用的数据类型之间做转换。
+5. **模型排布**：机器人的前 `num_dof` 个执行器依次对应 `num_dof` 个身体关节，关节在 `qpos` 中的位置按执行器的传动关节查找，不要求连续（例如手指关节夹在两条手臂之间）。浮动基座取首个执行器所在运动链根部的 free 关节。机器人重置在世界原点、朝向 +X，场景物体围绕原点布置。
+6. **附属执行器**：按 `names` 在模型中查找，须排在身体执行器之后并采用关节传动。模型一个都不含时这组执行器视为不存在（状态为空、目标被忽略），同一份机型配置可以配不带手的场景；只含一部分时构造失败。`enable=false` 时附属执行器同样松力。
+   - 场景可通过 geom 名称前缀选择换装功能。`aux_idle_` 表示空闲几何，`aux_active_` 表示工具几何。启用控制且提供整组附属目标时显示工具，目标为空或关闭控制时恢复空闲外观并将工具目标置回默认值。无前缀的几何保持原样。
+   - 只设置几何前缀时，两套几何共用一个物理模型。非当前组关闭碰撞和显示，当前组恢复原有掩码和透明度。
+   - 若机器人 XML 声明 `<custom><text name="detachable_tool" data="equipped.xml bare.xml"/></custom>`，场景须通过 `include` 引入第一个文件，两个文件都放在场景目录。加载时用同一场景分别编译带工具和普通机器人。两者的身体执行器名称、顺序和传动关节须一致，共享关节和场景约束须具名。工具使用独立关节和排在最后的附属执行器。
+   - 运行时只对当前物理模型步进。换装按关节名称迁移位置、速度、求解器初值、场景约束开关，保留时间和身体控制量。基座移动过快或工具会与外物重叠时推迟安装，工具仍有外部接触时推迟卸下。观察回调中的 `model/data` 代表实际物理模型，窗口和相机可使用固定布局的 `visual_model/visual_data` 及 `geom_alpha`。
+   - 物理循环落后超过两个步长时重新安排下次唤醒，避免切回轻量场景后加速追赶。仿真步长不变，不丢弃物理步。
+   - 换装场景与普通场景之间可以热切换。须先卸下工具，机器人须处在相同支撑面。此时仅迁移机器人，允许机器人关节之后有独立的被动家具关节和自由物体。
+7. **场景初始状态**：场景 XML 中名为 `scene_init` 的关键帧给出场景物体的初始 `qpos`（门的开度、物体的摆放）。关键帧须写满 `nq` 个值，其中机器人基座和关节的部分在重置时被 `init_height`、`default_joint_pos` 和附属执行器的 `default_pos` 覆盖。没有该关键帧时取模型默认值。
+8. **场景级参数**：`simulation.mujoco.scenes` 按场景文件名（不含目录）给出该场景专用的仿真参数，例如刚体多的场景用较大的步长保持实时。只能覆盖配置字段表中列出的六个参数，写了其他参数时构造失败。运行中切换场景时，新场景的初始高度和悬挂参数随之生效；`sim_dt` 与当前不同的场景不会切换，要在启动仿真时选择它。
+9. **悬挂保护的重力前馈**：按机器人自身的质量（浮动基座所在运动树）计算，不含场景中的其他刚体。
 
 ## 常见问题
 

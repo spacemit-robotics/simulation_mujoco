@@ -1,0 +1,7 @@
+simulation:
+  mujoco:
+    sim_dt: 0.001
+    viewer: false
+    scenes:
+      scene_settings.xml:
+        scene_xml: other_scene.xml
