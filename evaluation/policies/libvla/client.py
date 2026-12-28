@@ -64,15 +64,19 @@ class RemotePolicy:
         backend = self.info["backend"]
         self.g1 = control == G1_CONTROL
         self.gr1 = control == GR1_CONTROL
+        # The same controller can serve policies with different chunk and replan lengths.
         if self.gr1:
-            horizons = {"gr00t_n15_robocasa_gr1": 16}
+            horizons = {"gr00t_n15_robocasa_gr1": (16, 16)}
         elif self.g1:
-            horizons = {"gr00t_n17": 64}
+            horizons = {"gr00t_n17": (64, 20)}
         else:
-            horizons = {"pi0_libero": 50, "smolvla": 50, "molmoact2_libero": 10}
+            horizons = {"pi0_libero": (50, 10), "smolvla": (50, 10), "molmoact2_libero": (10, 10),
+                        "gr00t_n17_libero": (16, 8)}
         if backend not in horizons:
             raise ValueError(f"Policy {backend} does not support {control}")
-        self.horizon = horizons[backend]
+        self.horizon, default_steps = horizons[backend]
+        if self.action_steps is None:
+            self.action_steps = default_steps
         if not 1 <= self.action_steps <= self.horizon:
             raise ValueError(f"{backend}: --action-steps must be in [1, {self.horizon}]")
         self.info.update(adapter="libvla", action_steps=self.action_steps, endpoint=self.endpoint)
@@ -143,6 +147,9 @@ class RemotePolicy:
                 if values.shape != (self.horizon * 7,) or not np.isfinite(values).all():
                     raise ValueError("Invalid action chunk")
                 actions = values.reshape(self.horizon, 7)[:self.action_steps]
+                if self.info["backend"] == "gr00t_n17_libero":
+                    # GR00T uses 1 for open; Panda OSC uses -1 for open.
+                    actions[:, 6] = np.sign(0.5 - actions[:, 6])
             ms = reply["predict_ms"]
             if not math.isfinite(ms) or ms < 0:
                 raise ValueError("Invalid prediction time")

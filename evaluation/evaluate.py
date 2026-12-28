@@ -124,7 +124,7 @@ def main():
     parser.add_argument("--max-steps", type=positive,
                         help="Step limit (Spatial: 280; LocoManiLab: task table; RoboCasa: 720)")
     parser.add_argument("--action-steps", type=positive,
-                        help="Replan interval (LIBERO: 10; LocoManiLab: 20; RoboCasa: 16)")
+                        help="Replan interval (LIBERO: 8 for GR00T, otherwise 10; LocoManiLab: 20; RoboCasa: 16)")
     parser.add_argument("--scene-seed", type=int, help="First RoboCasa scene seed per task (default: 0)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--endpoint", default="tcp://127.0.0.1:28659", help="TCP address of an existing service")
@@ -157,12 +157,10 @@ def main():
         if args.suite not in (None, "tabletop"):
             parser.error("RoboCasa supports --suite tabletop")
         env = RoboCasa(ids, args.episodes, args.max_steps or 720, args.scene_seed or 0)
-        interval = 16
     elif args.env == "locomanilab":
         from envs.locomanilab import LocoManiLab
 
         env = LocoManiLab(args.suite or "atomic/seen", ids, args.episodes, args.max_steps)
-        interval = 20
     else:
         from envs.libero import SUITES, Libero
 
@@ -172,10 +170,9 @@ def main():
         if suite != "spatial" and args.max_steps is None:
             parser.error("specify --max-steps for this suite")
         env = Libero(suite, ids, args.episodes, args.max_steps or 280)
-        interval = 10
     seed = args.seed if args.seed is not None else 12345
     service = managed_server(args.k3, args.env, args.model, args.port or 28659, seed) if args.k3 else None
-    policy = RemotePolicy(args.endpoint, args.action_steps or interval, args.timeout_ms, service=service)
+    policy = RemotePolicy(args.endpoint, args.action_steps, args.timeout_ms, service=service)
     result = evaluate(env, policy, args.output, render=args.render, record=args.record)
     print(f'Success: {result["successes"]}/{result["completed"]} ({result["success_rate"]:.1%})')
     if "genuine_successes" in result:

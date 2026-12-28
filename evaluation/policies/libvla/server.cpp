@@ -198,7 +198,9 @@ msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, Poli
                     id, chunk.steps, std::move(chunk.fields), ms, info.instance_id, info.predictions});
             } else {
                 auto& action = chunk.fields.at("action");
-                if (chunk.steps != (info.backend == "molmoact2_libero" ? 10u : 50u) || !valid(action, chunk.steps * 7)) {
+                const size_t steps = info.backend == "molmoact2_libero" ? 10u :
+                                    info.backend == "gr00t_n17_libero" ? 16u : 50u;
+                if (chunk.steps != steps || !valid(action, chunk.steps * 7)) {
                     throw std::runtime_error("Invalid LIBERO action chunk");
                 }
                 msgpack::pack(reply, Prediction<std::vector<float>>{
@@ -248,10 +250,10 @@ int main(int argc, char** argv) {
         }
         if ((info.backend != "pi0_libero" && info.backend != "smolvla" &&
                 info.backend != "molmoact2_libero" && info.backend != "gr00t_n17" &&
-                info.backend != "gr00t_n15_robocasa_gr1") ||
+                info.backend != "gr00t_n17_libero" && info.backend != "gr00t_n15_robocasa_gr1") ||
             info.model.empty() || !port || port > 65535) {
             throw std::invalid_argument("Usage: policy_server --backend pi0_libero|smolvla|molmoact2_libero|gr00t_n17|"
-                                        "gr00t_n15_robocasa_gr1 "
+                                        "gr00t_n17_libero|gr00t_n15_robocasa_gr1 "
                                         "--model-dir DIR [--seed N] [--bind IPv4] [--port N] "
                                         "[--allow-ip IPv4] [--exit-on-eof]");
         }

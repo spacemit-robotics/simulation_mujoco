@@ -119,6 +119,7 @@ class LaunchTest(unittest.TestCase):
                 ("libero", "smolvla", "smolvla", "smolvla_libero"),
                 ("libero", "pi0", "pi0_libero", "pi0_libero"),
                 ("libero", "molmoact2", "molmoact2_libero", "molmoact2_libero"),
+                ("libero", "gr00t-n1.7", "gr00t_n17_libero", "gr00t_n17_libero"),
                 ("locomanilab", "gr00t-n1.7", "gr00t_n17", "gr00t_n17"),
                 ("robocasa", "gr00t-n1.5", "gr00t_n15_robocasa_gr1", "gr00t_n15_robocasa_gr1"),
             ):
@@ -143,7 +144,7 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(bare.returncode, 2)
         self.assertIn("libero smolvla", bare.stderr)
         for environment, model in (("robocasa", "smolvla"), ("libero", "gr00t"), ("libero", "gr00t-n1.5"),
-                                   ("libero", "gr00t-n1.7"), ("locomanilab", "gr00t-n1.5"), ("locomanilab", "pi0")):
+                                   ("locomanilab", "gr00t-n1.5"), ("locomanilab", "pi0")):
             with self.subTest(environment=environment, model=model):
                 result = subprocess.run([script, environment, model], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)
@@ -166,11 +167,14 @@ class LaunchTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(f"{tmp}/shared models/smolvla_libero", result.stderr)
             self.assertIn("scripts/download_model.sh SmolVLA-LIBERO", result.stderr)
+            result = subprocess.run([script, "libero", "gr00t-n1.7"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("scripts/download_model.sh GR00T-N1.7-LIBERO", result.stderr)
             self.assertFalse(Path(env["VLA_CACHE_DIR"]).exists())
 
     @patch.dict(os.environ, EVALUATION_K3_PREFIX="spacemit_robot/output/staging")
     def test_managed_service_uses_direct_tcp(self):
-        for model in ("smolvla", "pi0", "molmoact2"):
+        for model in ("smolvla", "pi0", "molmoact2", "gr00t-n1.7"):
             command, endpoint = server_command("user@192.0.2.2", "libero", model, 29000, 0)
             self.assertEqual(endpoint, "tcp://192.0.2.2:29000")
             self.assertNotIn("-L", command)
@@ -636,6 +640,31 @@ class ClientTest(unittest.TestCase):
         self.socket.recv.return_value = msgpack.packb(dict(reply, id=3, predictions=9))
         with self.assertRaisesRegex(ValueError, "left_hand"):
             policy.act(obs)
+
+    def test_replan_defaults_follow_the_connected_policy(self):
+        for backend, control, steps in (
+            ("pi0_libero", Libero.control, 10), ("smolvla", Libero.control, 10),
+            ("molmoact2_libero", Libero.control, 10), ("gr00t_n17_libero", Libero.control, 8),
+            ("gr00t_n17", LocoManiLab.control, 20), ("gr00t_n15_robocasa_gr1", RoboCasa.control, 16),
+        ):
+            with self.subTest(backend=backend):
+                self.assertEqual(self.connect(backend, None, control).info["action_steps"], steps)
+        self.assertEqual(self.connect("gr00t_n17_libero", 16).action_steps, 16)
+        with self.assertRaisesRegex(ValueError, "action-steps"):
+            self.connect("gr00t_n17_libero", 17)
+        with self.assertRaisesRegex(ValueError, "does not support"):
+            self.connect("gr00t_n17_libero", 8, LocoManiLab.control)
+
+    def test_gr00t_libero_gripper_and_interval(self):
+        policy = self.connect("gr00t_n17_libero", None)
+        chunk = [[1, 2, 3, 4, 5, 6, x] for x in (0.0, 0.5, 1.0, 0.9)] * 4
+        self.socket.recv.return_value = msgpack.packb(
+            dict(type="predict", id=2, instance_id="a", predictions=8,
+                 action=sum(chunk, []), steps=16, predict_ms=3.0))
+        for gripper in (1, 0, -1, -1) * 2:
+            np.testing.assert_equal(policy.act(self.obs), [1, 2, 3, 4, 5, 6, gripper])
+        self.assertFalse(policy.actions)
+        self.assertEqual(len(policy.requests), 1)
 
     def test_replanning_and_reset(self):
         for backend, interval in (("pi0_libero", 25), ("smolvla", 10)):

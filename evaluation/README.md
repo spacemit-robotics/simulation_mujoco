@@ -20,7 +20,7 @@ PC 运行仿真，按任务重置环境并统计**任务成功率**。K3 接收�
 ./components/simulation/mujoco/evaluation/evaluate_policy.sh --render
 ```
 
-- **换模型**：K3 按 Ctrl+C，将启动参数换为 `libero pi0` 或 `libero molmoact2`。PC 直连命令不变。
+- **换模型**：K3 按 Ctrl+C，将启动参数换为 `libero pi0`、`libero molmoact2` 或 `libero gr00t-n1.7`。PC 直连命令不变，GR00T N1.7 默认每 8 步重规划。
 
 ### LocoManiLab：G1 开冰箱
 
@@ -107,10 +107,13 @@ bash components/model_zoo/vla/scripts/download_model.sh GR00T-N1.5-RoboCasa-GR1
 | `SmolVLA-LIBERO` | `smolvla_libero/` | `libero smolvla` | 50 × 7 | 1–50 |
 | `Pi0-LIBERO` | `pi0_libero/` | `libero pi0` | 50 × 7 | 1–50 |
 | `MolmoAct2-LIBERO` | `molmoact2_libero/` | `libero molmoact2` | 10 × 7 | 1–10 |
+| `GR00T-N1.7-LIBERO` | `gr00t_n17_libero/` | `libero gr00t-n1.7` | 16 × 7 | 1–16 |
 | `GR00T-N1.7-LocoManiLab-G1` | `gr00t_n17/` | `locomanilab gr00t-n1.7` | 64 × (64 + 7 + 7) | 1–64 |
 | `GR00T-N1.5-RoboCasa-GR1` | `gr00t_n15_robocasa_gr1/` | `robocasa gr00t-n1.5` | 16 × 29 | 1–16 |
 
 `start_policy.sh` 只读取本地权重。每个子目录需要来自同一检查点的 `model.gguf` 和 `mmproj.gguf`。SmolVLA Base、SO-101 和 GR00T 的 G1 权重都不适用这里的 Panda 策略。
+
+GR00T N1.7 LIBERO 每次返回 16 步动作。客户端将夹爪输出转换为 Panda 控制量：大于 0.5 时打开（−1），小于 0.5 时闭合（+1），等于 0.5 时为 0。
 
 下载和启动默认共用 `~/.cache/models/vla/`（设置了 `XDG_CACHE_HOME` 时替代 `~/.cache`）。可通过 `VLA_CACHE_DIR` 指定其他绝对路径。已有权重时跳过下载，启动时也可在下方配置中用 `model_root` 指定这些子目录的父目录，优先于环境变量。
 
@@ -281,7 +284,7 @@ robocasa_root=/绝对路径/robocasa-gr1-tabletop-tasks
 
 #### 通用规则
 
-- **重规划**：`--action-steps` 指定每次预测后执行的动作步数，LIBERO 默认 10 步，LocoManiLab 默认 20 步，RoboCasa 默认 16 步，不能超过模型单次输出的步数。回合结束时丢弃剩余动作。切换回合不会重置策略随机数流，提前成功也会影响后续随机数位置。
+- **重规划**：`--action-steps` 指定每次预测后执行的动作步数，LIBERO 默认 10 步（GR00T N1.7 为 8 步），LocoManiLab 默认 20 步，RoboCasa 默认 16 步，不能超过模型单次输出的步数。回合结束时丢弃剩余动作。切换回合不会重置策略随机数流，提前成功也会影响后续随机数位置。
 - **有效性**：每次预测都核对服务实例标识和连续的预测序号，以检测服务重启或其他客户端插入的预测。校验失败、通信失败、动作无效或评测中断时，程序非零退出，报告为 `incomplete`，不计算成功率。使用 `--k3` 时，托管服务正常退出后才发布成功率。
 - **文件**：`episodes.jsonl` 每行一个已结束回合，包含任务、初态编号及摘要、步数、结果和预测记录。`summary.json` 记录环境版本、模型目录和文件大小、种子、服务实例标识（`policy.instance_id`）、连接时累计的预测调用次数（`policy.predictions`，新服务为 0），以及分任务和总体结果。仅使用 `complete` 的报告，同条件比较还要核对任务和初态。
 - **计时**：`policy.load_ms` 是加载耗时。`timing.count` 包括第一笔请求；`timing.first` 单列，剩余请求统计均值和最近秩 P95。K3 的 `predict_ms` 只计 `Policy::Predict`，PC 的 `rtt_ms` 从发送到收到回复，包含推理。动作队列命中不计入预测次数。纯推理性能使用模型库的 `vla_predict --benchmark`。
