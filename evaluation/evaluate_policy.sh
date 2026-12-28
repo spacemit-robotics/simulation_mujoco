@@ -12,6 +12,8 @@ board=
 alias_ip=
 locomanilab_python=
 locomanilab_root=
+robocasa_python=
+robocasa_root=
 
 # Optional machine-local settings, not shell code.
 if [[ -f "$here/local.conf" ]]; then
@@ -20,6 +22,8 @@ if [[ -f "$here/local.conf" ]]; then
             python) python=$value ;;
             locomanilab_python) locomanilab_python=$value ;;
             locomanilab_root) locomanilab_root=$value ;;
+            robocasa_python) robocasa_python=$value ;;
+            robocasa_root) robocasa_root=$value ;;
             endpoint) endpoint=${value:?Empty endpoint in local.conf} ;;
             k3) board=$value ;;
             k3_prefix) export EVALUATION_K3_PREFIX=${value:?Empty k3_prefix in local.conf} ;;
@@ -47,12 +51,13 @@ for arg in "$@"; do
             echo "Set endpoint in local.conf to use an existing service. SSH is optional (--k3 USER@IP --model NAME)."
             echo "Defaults: LIBERO Spatial, task 0, 1 episode, timestamped output."
             echo "G1 example: $0 --env locomanilab --task-ids 40"
+            echo "GR1 example: $0 --env robocasa --task-ids 5"
             echo "Use --task-ids all for the whole suite. Remaining options are from evaluate.py:"
             ;;
     esac
 done
 
-# Never use LIBERO's interpreter for G1: the two robosuite packages are incompatible.
+# The simulators require different robosuite and MuJoCo versions.
 case "$environment" in
     libero)
         if [[ -z "$python" && ! -d "$envs/mujoco-libero" && -x "$component/.venv/bin/python" ]]; then
@@ -60,7 +65,8 @@ case "$environment" in
         fi
         ;;
     locomanilab) python=$locomanilab_python ;;
-    *) echo "Unknown environment: $environment (expected libero or locomanilab)" >&2; exit 2 ;;
+    robocasa) python=$robocasa_python ;;
+    *) echo "Unknown environment: $environment (expected libero, locomanilab or robocasa)" >&2; exit 2 ;;
 esac
 
 if [[ -z "$python" ]]; then
@@ -74,13 +80,26 @@ if [[ -z "$python" ]]; then
     export PYTHONNOUSERSITE=1
     if [[ $environment == libero ]]; then
         export LIBERO_CONFIG_PATH="$dir/libero"
-    elif [[ -z "$locomanilab_root" ]]; then
+    elif [[ $environment == robocasa && -z "$robocasa_root" ]]; then
+        echo "Set robocasa_root in $here/local.conf to the robocasa-gr1-tabletop-tasks checkout." >&2
+        exit 2
+    elif [[ $environment == locomanilab && -z "$locomanilab_root" ]]; then
         echo "Set locomanilab_root in $here/local.conf to the LocoManiLab checkout." >&2
         exit 2
     fi
 fi
 
-if [[ $environment == locomanilab ]]; then
+if [[ $environment == robocasa ]]; then
+    export PYTHONNOUSERSITE=1 OPENBLAS_NUM_THREADS=1
+    if [[ -n "$robocasa_root" ]]; then
+        if [[ ! -f "$robocasa_root/robocasa/utils/gym_utils/gymnasium_groot.py" ||
+              ! -d "$robocasa_root/robocasa/models/assets/objects" ]]; then
+            echo "Check robocasa_root and download the GR1 tabletop assets." >&2
+            exit 2
+        fi
+        export PYTHONPATH="$robocasa_root${PYTHONPATH:+:$PYTHONPATH}"
+    fi
+elif [[ $environment == locomanilab ]]; then
     if [[ -n "$locomanilab_root" ]]; then
         external="$locomanilab_root/external"
         if [[ ! -d "$locomanilab_root/src/locomanilab" || ! -d "$external/g1_backend/g1_bridge" ||

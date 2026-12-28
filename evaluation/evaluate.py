@@ -117,11 +117,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--env", required=True, choices=list(BACKENDS))
     parser.add_argument("--policy", required=True, choices=["libvla"])
-    parser.add_argument("--suite", help="LIBERO: spatial (default), object, goal, long, 90; LocoManiLab: atomic/seen")
+    parser.add_argument("--suite",
+                        help="LIBERO: spatial, object, goal, long, 90; LocoManiLab: atomic/seen; RoboCasa: tabletop")
     parser.add_argument("--task-ids", default="all", help="Comma-separated zero-based task IDs or all (default)")
     parser.add_argument("--episodes", type=positive, default=10, help="Initial states per task")
-    parser.add_argument("--max-steps", type=positive, help="Step limit (Spatial: 280; LocoManiLab: task table)")
-    parser.add_argument("--action-steps", type=positive, help="Replan interval (LIBERO: 10; LocoManiLab: 20)")
+    parser.add_argument("--max-steps", type=positive,
+                        help="Step limit (Spatial: 280; LocoManiLab: task table; RoboCasa: 720)")
+    parser.add_argument("--action-steps", type=positive,
+                        help="Replan interval (LIBERO: 10; LocoManiLab: 20; RoboCasa: 16)")
+    parser.add_argument("--scene-seed", type=int, help="First RoboCasa scene seed per task (default: 0)")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--endpoint", default="tcp://127.0.0.1:28659", help="TCP address of an existing service")
     source.add_argument("--k3", help="Start a temporary service via SSH on [user@]board-IPv4")
@@ -134,6 +138,8 @@ def main():
     parser.add_argument("--record", action="store_true", help="Save one MP4 per episode in OUTPUT/videos")
     parser.add_argument("--output", type=Path, required=True, help="New directory for this run")
     args = parser.parse_args()
+    if args.scene_seed is not None and args.env != "robocasa":
+        parser.error("--scene-seed only applies to RoboCasa")
     if args.k3 and not args.model:
         parser.error("--k3 requires --model")
     if args.k3 and args.model not in BACKENDS[args.env]:
@@ -145,7 +151,14 @@ def main():
     from policies.libvla.client import RemotePolicy
 
     ids = None if args.task_ids == "all" else [int(i) for i in args.task_ids.split(",")]
-    if args.env == "locomanilab":
+    if args.env == "robocasa":
+        from envs.robocasa import RoboCasa
+
+        if args.suite not in (None, "tabletop"):
+            parser.error("RoboCasa supports --suite tabletop")
+        env = RoboCasa(ids, args.episodes, args.max_steps or 720, args.scene_seed or 0)
+        interval = 16
+    elif args.env == "locomanilab":
         from envs.locomanilab import LocoManiLab
 
         env = LocoManiLab(args.suite or "atomic/seen", ids, args.episodes, args.max_steps)

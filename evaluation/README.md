@@ -1,6 +1,6 @@
 # 机器人策略闭环评测
 
-PC 运行仿真，按任务重置环境并统计**任务成功率**。K3 接收图像、状态和指令，返回动作序列。支持 LIBERO 的 Panda 机械臂和 LocoManiLab 的 G1 人形机器人，不需要启动 SDK 机型应用、实机或本仓库的 C++ 实时仿真库。
+PC 运行仿真，按任务重置环境并统计**任务成功率**。K3 接收图像、状态和指令，返回动作序列。支持 LIBERO 的 Panda 机械臂、LocoManiLab 的 G1 移动操作和 RoboCasa 的 GR1 桌面操作，不需要启动 SDK 机型应用、实机或本仓库的 C++ 实时仿真库。
 
 ## 日常使用
 
@@ -34,6 +34,20 @@ PC 运行仿真，按任务重置环境并统计**任务成功率**。K3 接收�
 
 ```bash
 ./components/simulation/mujoco/evaluation/evaluate_policy.sh --env locomanilab --task-ids 40 --render
+```
+
+### RoboCasa：GR1 收罐入抽屉
+
+**1. K3：启动 GR00T N1.5**，看到 `gr00t_n15_robocasa_gr1 ready` 后保留终端。
+
+```bash
+./output/staging/bin/start_policy.sh robocasa gr00t-n1.5 --seed 42
+```
+
+**2. PC：运行 GR1 桌面任务**。第 5 题为 `PnPCanToDrawerClose`。这里指定单个场景；批量评测时按下方规则选取初态。
+
+```bash
+./components/simulation/mujoco/evaluation/evaluate_policy.sh --env robocasa --task-ids 5 --scene-seed 43 --render
 ```
 
 ### 通用操作
@@ -82,6 +96,8 @@ dpkg -L llama.cpp-tools-spacemit | grep -E '/(mtmd-vla.h|libsmt-vla.a)$'
 bash components/model_zoo/vla/scripts/download_model.sh SmolVLA-LIBERO
 # 或者，评测 G1 时下载：
 bash components/model_zoo/vla/scripts/download_model.sh GR00T-N1.7-LocoManiLab-G1
+# 或者，评测 GR1 时下载：
+bash components/model_zoo/vla/scripts/download_model.sh GR00T-N1.5-RoboCasa-GR1
 ```
 
 `start_policy.sh <环境> <模型标识>` 按两个参数一起选权重。不能省略环境；用 `-h` 查看当前支持的组合。
@@ -92,6 +108,7 @@ bash components/model_zoo/vla/scripts/download_model.sh GR00T-N1.7-LocoManiLab-G
 | `Pi0-LIBERO` | `pi0_libero/` | `libero pi0` | 50 × 7 | 1–50 |
 | `MolmoAct2-LIBERO` | `molmoact2_libero/` | `libero molmoact2` | 10 × 7 | 1–10 |
 | `GR00T-N1.7-LocoManiLab-G1` | `gr00t_n17/` | `locomanilab gr00t-n1.7` | 64 × (64 + 7 + 7) | 1–64 |
+| `GR00T-N1.5-RoboCasa-GR1` | `gr00t_n15_robocasa_gr1/` | `robocasa gr00t-n1.5` | 16 × 29 | 1–16 |
 
 `start_policy.sh` 只读取本地权重。每个子目录需要来自同一检查点的 `model.gguf` 和 `mmproj.gguf`。SmolVLA Base、SO-101 和 GR00T 的 G1 权重都不适用这里的 Panda 策略。
 
@@ -136,14 +153,15 @@ workers=8
 
 ### 1. 按需准备仿真环境
 
-在 Linux PC 上只安装要跑的环境。下列每组命令都从 **SDK 根目录**开始。安装脚本使用 Python 自带的 venv 和 pip，安装 CPU 版 PyTorch，不依赖 Conda 或 uv。已有环境会复用，无需手动激活。
+在 Linux PC 上只安装要跑的环境。下列每组命令都从 **SDK 根目录**开始。安装脚本使用 Python 自带的 venv 和 pip，仅 LIBERO 和 LocoManiLab 需要 CPU 版 PyTorch，不依赖 Conda 或 uv。已有环境会复用，无需手动激活。
 
 | 评测 | 需要的解释器（含 venv） | SDK 内的安装位置 |
 | --- | --- | --- |
 | LIBERO | `python3.11` | `output/envs/mujoco-libero/` |
 | LocoManiLab | `python3.10` | `output/envs/mujoco-locomanilab/` |
+| RoboCasa GR1 | `python3.10` | `output/envs/mujoco-robocasa/` |
 
-两套仿真使用不同的 MuJoCo 和 robosuite，不能混装。PC 需要 Git、EGL 和 OpenGL 运行库；预览另需 Tkinter，录像另需 FFmpeg。无需安装 llama 或编译 C++。场景与权重单独下载，已有资源可跳过。
+三套仿真使用不同的 MuJoCo 和 robosuite，不能混装。PC 需要 Git、EGL 和 OpenGL 运行库；预览另需 Tkinter，录像另需 FFmpeg。无需安装 llama 或编译 C++。场景与权重单独下载，已有资源可跳过。
 
 #### LIBERO
 
@@ -179,6 +197,23 @@ pwd
 
 **依赖检查**：按上游仿真方案固定 `any4hdmi` 和 `mjhub` 的版本，只安装闭环评测所需的依赖。`pip check` 会报告 `any4hdmi` 的分析和可视化依赖缺失（matplotlib、pandas、scikit-learn、viser、mjviser）。其中 mjviser 要求 MuJoCo ≥ 3.6，与该仿真固定的 3.3.1 冲突，不要为此升级 MuJoCo。评测的实时预览和录像不使用这些工具。
 
+#### RoboCasa GR1
+
+使用 [GR1 桌面任务仓库](https://github.com/robocasa/robocasa-gr1-tabletop-tasks/tree/4840e671596f93ca03651524b9f72ffb1aadfeff)，不是通用 RoboCasa 或 G1 的场景包。先安装 Git LFS，再准备源码和场景；已有完整目录可跳过下载。
+
+```bash
+./components/simulation/mujoco/evaluation/setup_env.sh robocasa
+sim_python="$PWD/output/envs/mujoco-robocasa/bin/python"
+git clone https://github.com/robocasa/robocasa-gr1-tabletop-tasks.git "$HOME/robocasa-gr1-tabletop-tasks"
+cd "$HOME/robocasa-gr1-tabletop-tasks"
+git switch --detach 4840e671596f93ca03651524b9f72ffb1aadfeff
+git lfs pull
+"$sim_python" robocasa/scripts/download_tabletop_assets.py -y
+pwd
+```
+
+把 `pwd` 输出填入下一步的 `robocasa_root`。PC 仅加载仿真和任务源码，无需安装 Python 版 GR00T 或 SONIC。
+
 ### 2. 指定板卡
 
 在 `components/simulation/mujoco` 下新建 `evaluation/local.conf`，填入与 K3 的 `bind` 和 `port` 一致的地址。以下是示例，不要照抄 IP。
@@ -187,9 +222,11 @@ pwd
 endpoint=tcp://192.0.2.2:28659
 # 仅 LocoManiLab 需要。
 locomanilab_root=/绝对路径/LocoManiLab
+# 仅 RoboCasa GR1 需要。
+robocasa_root=/绝对路径/robocasa-gr1-tabletop-tasks
 ```
 
-启动器默认选 LIBERO，传入 `--env locomanilab` 则使用 G1 环境。已有自定义环境可分别用 `python=`（LIBERO）、`locomanilab_python=`（G1）指定解释器，优先于脚本安装的环境。**从旧版迁移时，删除这两项即可恢复自动选择。** 未安装新版 LIBERO 时仍可使用组件下的 `.venv/bin/python`。配置只接受 `key=value`，路径用绝对路径，不加引号或 Shell 变量。
+启动器默认选 LIBERO，按 `--env` 选择独立环境。已有自定义环境可用 `python=`（LIBERO）、`locomanilab_python=`（G1）、`robocasa_python=`（GR1）指定解释器，删除对应配置即可恢复自动选择。未安装新版 LIBERO 时仍可使用组件下的 `.venv/bin/python`。配置只接受 `key=value`，路径用绝对路径，不加引号或 Shell 变量。
 
 回到 SDK 根目录按[日常使用](#日常使用)启动两端。PC 主动建立 TCP 连接，K3 在同一连接上回复，无需反向访问 PC、建立隧道或配置 SSH。
 
@@ -201,8 +238,8 @@ locomanilab_root=/绝对路径/LocoManiLab
 
 默认无窗口、不录像。两种功能都用 PC 上的 Pillow ≥ 10.1。预览还需要可用的图形桌面和 Python 的 Tkinter、ImageTk；录像需要 PATH 中的 FFmpeg 支持 `libx264`。维持 `MUJOCO_GL=egl`，窗口直接显示仿真观测，不另建仿真场景。
 
-- `--render`：Panda 显示外部和腕部视角，G1 显示头部视角。上方是任务和指令，下方是当前步数、最近一次预测耗时及已完成回合的原始成功率。等待策略返回时画面暂停，窗口不是可拖动的 3D 查看器。按 Esc 或关闭窗口会中断评测。
-- `--record`：可在无桌面的 PC 上单独使用。按仿真时间（Panda 20 fps，G1 50 fps）写入每回合的初始画面和每个控制步后的画面，包含终止帧，不录制推理等待时间。视频时长不能用来衡量真实推理速度。
+- `--render`：Panda 显示外部和腕部视角，G1、GR1 显示策略使用的头部视角。上方是任务和指令，下方是当前步数、最近一次预测耗时及已完成回合的原始成功率。等待策略返回时画面暂停，窗口不是可拖动的 3D 查看器。按 Esc 或关闭窗口会中断评测。
+- `--record`：可在无桌面的 PC 上单独使用。按仿真时间（Panda、GR1 20 fps，G1 50 fps）写入每回合的初始画面和每个控制步后的画面，包含终止帧，不录制推理等待时间。视频时长不能用来衡量真实推理速度。
 - 在 `episodes.jsonl` 的 `video` 字段查看相对路径，例如 `videos/0001-success.mp4`。编号按本次执行顺序从 1 开始。失败和超时也会保存；中断或编码异常时可能留下 `*-partial.mp4`，不作为已完成回合。
 
 ### 批量运行与读数
@@ -231,9 +268,20 @@ locomanilab_root=/绝对路径/LocoManiLab
 - **初态复现**：仅恢复物理状态不能固定场景外观。构建、重置环境时用初态编号作为 `reset_seed`，与 K3 的策略种子分开。横评时逐回合对照 `state_sha256` 和 `first_rgb_sha256`（沉降后、旋转前的两幅原图）；不同渲染器也可能造成像素差异。
 - **计分**：仅 `check_success()` 为真算成功。提前终止未成功、步数耗尽分别记为 `failure`、`timeout`。
 
+#### RoboCasa GR1
+
+```bash
+# tabletop 全部 24 题，每题 10 个场景种子
+./evaluation/evaluate_policy.sh --env robocasa --task-ids all --episodes 10
+```
+
+- **任务**：按[任务表](envs/robocasa.py)编号 0–23。每题从 `--scene-seed`（默认 0）开始逐回合加一，创建和重置环境时使用同一种子。该参数独立于 K3 的策略种子。可核对报告中的指令、`reset_seed` 和 `first_rgb_sha256.ego_view`。
+- **控制**：以 20 Hz 推进，使用上游裁剪补边后的 256 × 256 第一视角 RGB 和原始关节角。双臂各 7 维、双手各 6 维、腰部 3 维，直接执行绝对关节目标。部分角度超出上游 Gym 标注的 [-1, 1]，不做裁剪。
+- **计分**：首次 `info["success"]` 为真即成功；未成功的环境终止记为失败，达到 `--max-steps`（默认 720）记为超时。
+
 #### 通用规则
 
-- **重规划**：`--action-steps` 指定每次预测后执行的动作步数，LIBERO 默认 10 步，LocoManiLab 默认 20 步，不能超过模型单次输出的步数。回合结束时丢弃剩余动作。切换回合不会重置策略随机数流，提前成功也会影响后续随机数位置。
+- **重规划**：`--action-steps` 指定每次预测后执行的动作步数，LIBERO 默认 10 步，LocoManiLab 默认 20 步，RoboCasa 默认 16 步，不能超过模型单次输出的步数。回合结束时丢弃剩余动作。切换回合不会重置策略随机数流，提前成功也会影响后续随机数位置。
 - **有效性**：每次预测都核对服务实例标识和连续的预测序号，以检测服务重启或其他客户端插入的预测。校验失败、通信失败、动作无效或评测中断时，程序非零退出，报告为 `incomplete`，不计算成功率。使用 `--k3` 时，托管服务正常退出后才发布成功率。
 - **文件**：`episodes.jsonl` 每行一个已结束回合，包含任务、初态编号及摘要、步数、结果和预测记录。`summary.json` 记录环境版本、模型目录和文件大小、种子、服务实例标识（`policy.instance_id`）、连接时累计的预测调用次数（`policy.predictions`，新服务为 0），以及分任务和总体结果。仅使用 `complete` 的报告，同条件比较还要核对任务和初态。
 - **计时**：`policy.load_ms` 是加载耗时。`timing.count` 包括第一笔请求；`timing.first` 单列，剩余请求统计均值和最近秩 P95。K3 的 `predict_ms` 只计 `Policy::Predict`，PC 的 `rtt_ms` 从发送到收到回复，包含推理。动作队列命中不计入预测次数。纯推理性能使用模型库的 `vla_predict --benchmark`。
@@ -273,7 +321,7 @@ LD_LIBRARY_PATH="/已有安装前缀/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 
 ## 扩展和自测
 
-[LIBERO](envs/libero.py) 和 [LocoManiLab](envs/locomanilab.py) 分别定义任务、初态、控制方式和成功条件。[策略适配器](policies/libvla/client.py)通过控制方式检查配对，管理历史、动作队列和通信。[评测循环](evaluate.py)每步只调用一次 `policy.act(obs)`，不要求策略使用语言、远端服务或批量输出。按环境或推理接口增加实现，在命令行入口接入；不要把具体模型分支放入回合循环。
+[LIBERO](envs/libero.py)、[LocoManiLab](envs/locomanilab.py) 和 [RoboCasa](envs/robocasa.py) 分别定义任务、初态、控制方式和成功条件。[策略适配器](policies/libvla/client.py)通过控制方式检查配对，管理历史、动作队列和通信。[评测循环](evaluate.py)每步只调用一次 `policy.act(obs)`，不要求策略使用语言、远端服务或批量输出。按环境或推理接口增加实现，在命令行入口接入；不要把具体模型分支放入回合循环。
 
 无板基础测试仅需 NumPy、pyzmq 和 msgpack。可视化测试使用 Pillow，录像集成测试另用 FFmpeg 和 ffprobe 解码计帧。缺少可选工具时对应测试会跳过。在 SDK 根目录执行，只有 G1 环境时将 `mujoco-libero` 换成 `mujoco-locomanilab`：
 

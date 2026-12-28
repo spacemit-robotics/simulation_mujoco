@@ -8,7 +8,7 @@ component=${here%/evaluation}
 envs=${component%/components/simulation/mujoco}/output/envs
 
 usage() {
-    echo "Usage: $0 libero | locomanilab"
+    echo "Usage: $0 libero | locomanilab | robocasa"
     echo "Install PC dependencies in $envs/mujoco-<environment> (no models or scenes)."
 }
 
@@ -16,6 +16,7 @@ if [[ $# != 1 ]]; then usage >&2; exit 2; fi
 case "$1" in
     libero) version=3.11; cpu=(torch==2.12.0 torchvision==0.27.0) ;;
     locomanilab) version=3.10; cpu=(torch==2.5.1) ;;
+    robocasa) version=3.10; cpu=() ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -35,12 +36,14 @@ fi
 
 export PATH="$dir/bin:$PATH"
 "$python" -m pip install 'pip>=24'
-"$python" -m pip install --index-url https://download.pytorch.org/whl/cpu "${cpu[@]}"
+if (( ${#cpu[@]} )); then
+    "$python" -m pip install --index-url https://download.pytorch.org/whl/cpu "${cpu[@]}"
+fi
 "$python" -m pip install -r "$here/envs/$1.txt"
 if [[ $1 == libero ]]; then
     # LIBERO stores absolute task paths on first import. Keep them tied to this venv.
     LIBERO_CONFIG_PATH="$dir/libero" "$python" -c 'import libero.libero' <<< n
-else
+elif [[ $1 == locomanilab ]]; then
     # Follow the simulator's pinned motion libraries without replacing MuJoCo or torch.
     "$python" -m pip install --no-deps \
         'any4hdmi @ git+https://github.com/EGalahad/any4hdmi.git@5d0ae1915c904c64f2480a055aa1693523b9e4b4' \

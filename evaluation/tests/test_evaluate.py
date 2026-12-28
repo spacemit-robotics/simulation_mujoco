@@ -23,6 +23,7 @@ import zmq
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from envs.libero import Libero, make_cases, observation  # noqa: E402
 from envs.locomanilab import LocoManiLab, make_cases as g1_cases  # noqa: E402
+from envs.robocasa import JOINTS, RoboCasa  # noqa: E402
 from evaluate import evaluate, main, timings  # noqa: E402
 from policies.libvla.client import RemotePolicy  # noqa: E402
 from policies.libvla.launch import managed_server, server_command  # noqa: E402
@@ -36,7 +37,7 @@ class LaunchTest(unittest.TestCase):
             evaluation.mkdir(parents=True)
             runner = shutil.copy(Path(__file__).resolve().parents[1] / "evaluate_policy.sh", evaluation)
             envs = root / "output/envs"
-            for name in ("libero", "locomanilab"):
+            for name in ("libero", "locomanilab", "robocasa"):
                 python = envs / f"mujoco-{name}/bin/python"
                 python.parent.mkdir(parents=True)
                 python.write_text('#!/bin/sh\necho "$0|$PYTHONPATH|$LIBERO_CONFIG_PATH"\n')
@@ -45,13 +46,19 @@ class LaunchTest(unittest.TestCase):
             for directory in ("src/locomanilab", "external/g1_backend/g1_bridge",
                               "external/humanoid_benchmark/robosuite_src/robosuite"):
                 (source / directory).mkdir(parents=True)
-            (evaluation / "local.conf").write_text(f"locomanilab_root={source}\n")
+            gr1 = root / "GR1 tabletop"
+            (gr1 / "robocasa/models/assets/objects").mkdir(parents=True)
+            (gr1 / "robocasa/utils/gym_utils").mkdir(parents=True)
+            (gr1 / "robocasa/utils/gym_utils/gymnasium_groot.py").touch()
+            (evaluation / "local.conf").write_text(f"locomanilab_root={source}\nrobocasa_root={gr1}\n")
             env = dict(os.environ, PYTHONPATH="/old/site-packages", LIBERO_CONFIG_PATH="/old/libero")
             libero = subprocess.check_output([runner], text=True, env=env).strip()
             self.assertEqual(libero, f"{envs}/mujoco-libero/bin/python||{envs}/mujoco-libero/libero")
             g1 = subprocess.check_output([runner, "--env=locomanilab"], text=True, env=env)
             self.assertTrue(g1.startswith(f"{envs}/mujoco-locomanilab/bin/python|{source}/src:"))
             self.assertNotIn("/old/site-packages", g1)
+            tabletop = subprocess.check_output([runner, "--env", "robocasa"], text=True, env=env)
+            self.assertTrue(tabletop.startswith(f"{envs}/mujoco-robocasa/bin/python|{gr1}|"))
 
     def test_missing_g1_environment_never_falls_back_to_libero(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,6 +120,7 @@ class LaunchTest(unittest.TestCase):
                 ("libero", "pi0", "pi0_libero", "pi0_libero"),
                 ("libero", "molmoact2", "molmoact2_libero", "molmoact2_libero"),
                 ("locomanilab", "gr00t-n1.7", "gr00t_n17", "gr00t_n17"),
+                ("robocasa", "gr00t-n1.5", "gr00t_n15_robocasa_gr1", "gr00t_n15_robocasa_gr1"),
             ):
                 folder = home / "my models" / directory
                 folder.mkdir(parents=True)
@@ -508,6 +516,46 @@ class LocoManiLabTest(unittest.TestCase):
             env.controller.set_vla_action.assert_called_once_with(action)
 
 
+class RoboCasaTest(unittest.TestCase):
+    def test_task_plan(self):
+        env = RoboCasa(None, 2, 720, 42)
+        self.assertEqual(len({case["id"] for case in env.cases}), 48)
+        self.assertEqual(env.cases[11]["name"], "PnPCanToDrawerClose")
+        self.assertEqual([case["reset_seed"] for case in env.cases], [42, 43] * 24)
+        for ids in ([], [-1], [24], [0, 0]):
+            with self.assertRaises(ValueError):
+                RoboCasa(ids, 1, 720)
+        with self.assertRaises(ValueError):
+            RoboCasa([5], 2, 720, 2**32 - 1)
+
+    def test_seed_and_joint_mapping(self):
+        env = RoboCasa([5], 1, 720, 43)
+        raw = {"state." + name: np.full(width, 2.1) for name, width in JOINTS.items()}
+        rgb = np.zeros((256, 256, 3), dtype=np.uint8)
+        raw["video.ego_view_bg_crop_pad_res256_freq20"] = rgb
+        raw["annotation.human.coarse_action"] = "unlocked_waist: put the can away"
+        gym = Mock()
+        scene = gym.make.return_value
+        scene.reset.return_value = raw, {}
+        modules = {"gymnasium": gym, "robocasa": Mock(), "robocasa.utils": Mock(), "robocasa.utils.gym_utils": Mock()}
+        with patch.dict(sys.modules, modules), patch("envs.robocasa.version", return_value="1"):
+            obs = env.reset(env.cases[0])
+        gym.make.assert_called_once_with("gr1_unified/PnPCanToDrawerClose_GR1ArmsAndWaistFourierHands_Env",
+                                         enable_render=True, seed=43)
+        scene.reset.assert_called_once_with(seed=43)
+        self.assertIs(env.views(obs)["GR1 ego view"], rgb)
+        self.assertAlmostEqual(float(obs["state"]["left_arm"][0]), 2.1, places=5)
+        for done, truncated, success, expected in [(False, False, False, None), (True, False, False, "failure"),
+                                                    (False, True, False, "failure"), (True, False, True, "success")]:
+            scene.step.return_value = raw, 1, done, truncated, {"success": success}
+            self.assertEqual(env.step(obs["state"])[1], expected)
+            self.assertEqual(set(scene.step.call_args.args[0]), {"action." + k for k in JOINTS})
+        with self.assertRaisesRegex(ValueError, "waist"):
+            env.step(dict(obs["state"], waist=[0, np.nan, 1]))
+        env.close()
+        scene.close.assert_called_once()
+
+
 class ClientTest(unittest.TestCase):
     def setUp(self):
         image = np.zeros((256, 256, 3), dtype=np.uint8)
@@ -562,6 +610,32 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(len(policy.actions), 19)
         policy.reset({})
         self.assertFalse(policy.actions)
+
+    def test_gr1_protocol(self):
+        backend = "gr00t_n15_robocasa_gr1"
+        for name, steps, control in ((backend, 16, LocoManiLab.control), (backend, 16, Libero.control),
+                                     ("gr00t_n17", 16, RoboCasa.control), (backend, 17, RoboCasa.control)):
+            with self.assertRaises(ValueError):
+                self.connect(name, steps, control)
+        policy = self.connect(backend, 16, RoboCasa.control)
+        rgb = self.obs["cameras"]["agent"]
+        obs = {"cameras": {"ego_view": rgb}, "state": {k: np.zeros(n) for k, n in JOINTS.items()},
+               "instruction": "unlocked_waist: put the can away"}
+        fields = {k: list(range(n * 16)) for k, n in JOINTS.items()}
+        reply = dict(type="predict", id=2, instance_id="a", predictions=8, steps=16, action=fields, predict_ms=1)
+        self.socket.recv.return_value = msgpack.packb(reply)
+        for i in range(16):
+            action = policy.act(obs)
+            for k, n in JOINTS.items():
+                np.testing.assert_array_equal(action[k], np.arange(n) + i * n)
+        self.assertEqual(len(policy.requests), 1)
+        packet = msgpack.unpackb(self.socket.send.call_args.args[0])
+        self.assertEqual(packet["cameras"], {"ego_view": rgb.tobytes()})
+        self.assertEqual(packet["state"]["right_hand"], [0] * 6)
+        fields["left_hand"].pop()
+        self.socket.recv.return_value = msgpack.packb(dict(reply, id=3, predictions=9))
+        with self.assertRaisesRegex(ValueError, "left_hand"):
+            policy.act(obs)
 
     def test_replanning_and_reset(self):
         for backend, interval in (("pi0_libero", 25), ("smolvla", 10)):

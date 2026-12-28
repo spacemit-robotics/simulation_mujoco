@@ -1,0 +1,17 @@
+# GR1 tabletop simulation; the checkout supplies robocasa and its assets.
+mujoco==3.2.6
+robosuite==1.5.1
+gymnasium==1.0.0
+numpy==1.26.4
+numba==0.61.2
+scipy==1.15.3
+opencv-python==4.11.0.86
+Pillow>=10.1
+imageio
+h5py
+lxml
+pyyaml
+termcolor
+tqdm
+pyzmq
+msgpack

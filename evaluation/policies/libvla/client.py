@@ -14,16 +14,18 @@ import zmq
 
 G1_CONTROL = "locomanilab/g1/sonic_v1_1"
 G1_ACTIONS = {"motion_token": 64, "left_hand_joints": 7, "right_hand_joints": 7}
+GR1_CONTROL = "robocasa/gr1/arms_waist_fourier_hands"
+GR1_JOINTS = {"left_arm": 7, "right_arm": 7, "left_hand": 6, "right_hand": 6, "waist": 3}
 
 
-def g1_actions(fields, horizon, steps):
-    if not isinstance(fields, dict) or fields.keys() != G1_ACTIONS.keys():
-        raise ValueError("Missing or unexpected G1 action fields")
+def named_actions(fields, widths, horizon, steps):
+    if not isinstance(fields, dict) or fields.keys() != widths.keys():
+        raise ValueError("Missing or unexpected action fields")
     chunk = {}
-    for name, width in G1_ACTIONS.items():
+    for name, width in widths.items():
         values = np.asarray(fields[name], dtype=np.float32)
         if values.shape != (horizon * width,) or not np.isfinite(values).all():
-            raise ValueError(f"Invalid G1 action field: {name}")
+            raise ValueError(f"Invalid action field: {name}")
         chunk[name] = values.reshape(horizon, width)
     return [{name: values[i] for name, values in chunk.items()} for i in range(steps)]
 
@@ -41,7 +43,7 @@ class RemotePolicy:
         self.requests = []
 
     def connect(self, control):
-        if control not in ("libero/panda/osc_pose", G1_CONTROL):
+        if control not in ("libero/panda/osc_pose", G1_CONTROL, GR1_CONTROL):
             raise ValueError(f"Unsupported libvla controller: {control}")
         if self.service is not None:
             self.endpoint = self.resources.enter_context(self.service)
@@ -61,7 +63,13 @@ class RemotePolicy:
             raise ValueError("Invalid initial prediction sequence")
         backend = self.info["backend"]
         self.g1 = control == G1_CONTROL
-        horizons = {"gr00t_n17": 64} if self.g1 else {"pi0_libero": 50, "smolvla": 50, "molmoact2_libero": 10}
+        self.gr1 = control == GR1_CONTROL
+        if self.gr1:
+            horizons = {"gr00t_n15_robocasa_gr1": 16}
+        elif self.g1:
+            horizons = {"gr00t_n17": 64}
+        else:
+            horizons = {"pi0_libero": 50, "smolvla": 50, "molmoact2_libero": 10}
         if backend not in horizons:
             raise ValueError(f"Policy {backend} does not support {control}")
         self.horizon = horizons[backend]
@@ -94,11 +102,12 @@ class RemotePolicy:
         self.requests.clear()
 
     def _inputs(self, obs):
-        if self.g1:
+        if self.g1 or self.gr1:
             rgb = obs["cameras"]["ego_view"]
-            if rgb.dtype != np.uint8 or rgb.shape != (240, 320, 3):
-                raise ValueError("Bad G1 ego_view RGB8 frame")
-            return dict(cameras={"ego_view": rgb.tobytes()}, width=320, height=240,
+            width, height = (320, 240) if self.g1 else (256, 256)
+            if rgb.dtype != np.uint8 or rgb.shape != (height, width, 3):
+                raise ValueError("Bad ego_view RGB8 frame")
+            return dict(cameras={"ego_view": rgb.tobytes()}, width=width, height=height,
                         state={key: values.tolist() for key, values in obs["state"].items()})
         cameras = {}
         for source, key in zip(("agent", "wrist"), self.camera_keys):
@@ -126,8 +135,9 @@ class RemotePolicy:
             self.predictions = count
             if reply["steps"] != self.horizon:
                 raise ValueError("Invalid action horizon")
-            if self.g1:
-                actions = g1_actions(reply["action"], self.horizon, self.action_steps)
+            if self.g1 or self.gr1:
+                widths = G1_ACTIONS if self.g1 else GR1_JOINTS
+                actions = named_actions(reply["action"], widths, self.horizon, self.action_steps)
             else:
                 values = np.asarray(reply["action"], dtype=np.float32)
                 if values.shape != (self.horizon * 7,) or not np.isfinite(values).all():

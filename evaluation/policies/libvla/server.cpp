@@ -100,8 +100,12 @@ bool valid(const std::vector<float>& values, size_t size) {
         std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); });
 }
 
+const std::map<std::string, size_t> gr1_joints = {
+    {"left_arm", 7}, {"right_arm", 7}, {"left_hand", 6}, {"right_hand", 6}, {"waist", 3}};
+
 vla::Observation decode(const Request& req, const std::string& backend) {
     const bool g1 = backend == "gr00t_n17";
+    const bool humanoid = g1 || backend == "gr00t_n15_robocasa_gr1";
     const int width = g1 ? 320 : 256;
     const int height = g1 ? 240 : 256;
     if (req.at("width").as<int>() != width || req.at("height").as<int>() != height) {
@@ -110,21 +114,22 @@ vla::Observation decode(const Request& req, const std::string& backend) {
     vla::Observation obs;
     obs.instruction = req.at("instruction").as<std::string>();
     if (obs.instruction.empty()) throw std::invalid_argument("Missing instruction");
-    if (g1) {
-        static const std::map<std::string, size_t> widths = {
+    if (humanoid) {
+        static const std::map<std::string, size_t> g1_state = {
             {"left_leg", 6}, {"right_leg", 6}, {"waist", 3}, {"left_arm", 7}, {"right_arm", 7},
             {"left_hand", 7}, {"right_hand", 7}, {"projected_gravity", 3}};
+        const auto& widths = g1 ? g1_state : gr1_joints;
         obs.state = req.at("state").as<decltype(obs.state)>();
-        if (obs.state.size() != widths.size()) throw std::invalid_argument("Expected eight G1 state fields");
+        if (obs.state.size() != widths.size()) throw std::invalid_argument("Unexpected state field count");
         for (const auto& [key, count] : widths) {
-            if (!valid(obs.state.at(key), count)) throw std::invalid_argument("Invalid G1 state: " + key);
+            if (!valid(obs.state.at(key), count)) throw std::invalid_argument("Invalid state: " + key);
         }
     } else {
         obs.state["state"] = req.at("state").as<std::vector<float>>();
         if (!valid(obs.state.at("state"), 8)) throw std::invalid_argument("Expected eight finite state values");
     }
     const auto images = req.at("cameras").as<Request>();
-    if (images.size() != (g1 ? 1u : 2u)) throw std::invalid_argument("Unexpected camera count");
+    if (images.size() != (humanoid ? 1u : 2u)) throw std::invalid_argument("Unexpected camera count");
     auto camera = [&](const char* key) {
         const auto& image = images.at(key);
         if (image.type != msgpack::type::BIN || image.via.bin.size != static_cast<size_t>(width * height * 3)) {
@@ -133,7 +138,7 @@ vla::Observation decode(const Request& req, const std::string& backend) {
         // The caller keeps the unpacked message alive until Predict returns.
         obs.cameras[key] = {reinterpret_cast<const uint8_t*>(image.via.bin.ptr), image.via.bin.size, width, height};
     };
-    if (g1) {
+    if (humanoid) {
         camera("ego_view");
     } else {
         camera(backend == "smolvla" ? "camera1" : "agent");
@@ -176,12 +181,18 @@ msgpack::sbuffer respond(const zmq::message_t& packet, vla::Policy& policy, Poli
             const auto start = Clock::now();
             auto chunk = policy.Predict(obs);
             const double ms = elapsed_ms(start);
-            if (info.backend == "gr00t_n17") {
-                if (chunk.steps != 64 || chunk.fields.size() != 3 ||
-                    !valid(chunk.fields.at("motion_token"), 64 * 64) ||
-                    !valid(chunk.fields.at("left_hand_joints"), 64 * 7) ||
-                    !valid(chunk.fields.at("right_hand_joints"), 64 * 7)) {
-                    throw std::runtime_error("Invalid G1 action chunk");
+            if (info.backend == "gr00t_n17" || info.backend == "gr00t_n15_robocasa_gr1") {
+                static const std::map<std::string, size_t> g1_actions = {
+                    {"motion_token", 64}, {"left_hand_joints", 7}, {"right_hand_joints", 7}};
+                const bool g1 = info.backend == "gr00t_n17";
+                const auto& widths = g1 ? g1_actions : gr1_joints;
+                if (chunk.steps != (g1 ? 64u : 16u) || chunk.fields.size() != widths.size()) {
+                    throw std::runtime_error("Invalid action chunk for " + info.backend);
+                }
+                for (const auto& [key, count] : widths) {
+                    if (!valid(chunk.fields.at(key), chunk.steps * count)) {
+                        throw std::runtime_error("Invalid action: " + key);
+                    }
                 }
                 msgpack::pack(reply, Prediction<decltype(chunk.fields)>{
                     id, chunk.steps, std::move(chunk.fields), ms, info.instance_id, info.predictions});
@@ -236,9 +247,11 @@ int main(int argc, char** argv) {
             }
         }
         if ((info.backend != "pi0_libero" && info.backend != "smolvla" &&
-                info.backend != "molmoact2_libero" && info.backend != "gr00t_n17") ||
+                info.backend != "molmoact2_libero" && info.backend != "gr00t_n17" &&
+                info.backend != "gr00t_n15_robocasa_gr1") ||
             info.model.empty() || !port || port > 65535) {
-            throw std::invalid_argument("Usage: policy_server --backend pi0_libero|smolvla|molmoact2_libero|gr00t_n17 "
+            throw std::invalid_argument("Usage: policy_server --backend pi0_libero|smolvla|molmoact2_libero|gr00t_n17|"
+                                        "gr00t_n15_robocasa_gr1 "
                                         "--model-dir DIR [--seed N] [--bind IPv4] [--port N] "
                                         "[--allow-ip IPv4] [--exit-on-eof]");
         }
